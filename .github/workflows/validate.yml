@@ -56,7 +56,7 @@ jobs:
           pip install .[test]
       - name: Tests suite
         run: |
-          pytest -p no:sugar
+          pytest
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7.1.1
         with:

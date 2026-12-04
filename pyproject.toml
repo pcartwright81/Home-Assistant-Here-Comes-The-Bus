@@ -6,7 +6,7 @@ version = "v1.0.6"
 requires-python = ">=3.14"
 dependencies = [
     "pip==26.3",
-    "homeassistant==2026.10.4",
+    "homeassistant==2026.12.0",
     "hcb-soap-client==0.1.5",
 ]
 
@@ -15,20 +15,22 @@ include = ["custom_components*"]
 
 [project.optional-dependencies]
 test = [
-    "pytest-homeassistant-custom-component==0.13.375",
-    "pytest-freezer==0.4.9",
+    "pytest-homeassistant==2026.12.0",
+    "pytest-cov==7.1.0",
+    "pytest-timeout==2.4.0",
     "pycares<5.2.2",
     "colorlog==6.12.0",
 ]
-dev = ["ruff==0.17.4", "debugpy==1.8.22"]
+dev = ["ruff==0.17.6", "debugpy==1.8.22"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
 testpaths = ["tests"]
 norecursedirs = [".git", "testing_config"]
 
-addopts = "--timeout=150 --cov-report=xml:coverage.xml --cov-report=term-missing --cov=custom_components.here_comes_the_bus --cov-fail-under=100 --disable-socket --allow-unix-socket"
+addopts = "-p no:respx --timeout=150 --cov-report=xml:coverage.xml --cov-report=term-missing --cov=custom_components.here_comes_the_bus --cov-fail-under=100 --disable-socket --allow-unix-socket"
 
 [tool.coverage.report]
 exclude_also = ["raise NotImplementedError", "if TYPE_CHECKING:"]

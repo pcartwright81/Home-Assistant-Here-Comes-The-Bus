@@ -2,12 +2,11 @@
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.auth.providers.homeassistant import InvalidAuth
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.here_comes_the_bus import async_reload_entry
 from custom_components.here_comes_the_bus.config_flow import HCBConfigFlowHandler
@@ -31,14 +30,6 @@ MOCK_USER_INPUT = {
     CONF_UPDATE_INTERVAL: 20,
     CONF_START_TIME_OFFSET: -30,
 }
-
-
-# This fixture is used to enable custom integrations, otherwise the custom_components
-# folder will not be loaded.
-@pytest.fixture(autouse=True)
-def auto_enable_custom_integrations(enable_custom_integrations):  # noqa: ANN001, ANN201, ARG001
-    """Enable custom integrations."""
-    return
 
 
 async def test_async_step_user_success(hass: HomeAssistant) -> None:
