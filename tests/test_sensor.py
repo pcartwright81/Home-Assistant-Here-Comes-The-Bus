@@ -1,9 +1,9 @@
 """Test the sensor module."""
 
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.core import HomeAssistant
 
 from custom_components.here_comes_the_bus.data import StudentData
 from custom_components.here_comes_the_bus.eta import Estimate
@@ -12,6 +12,9 @@ from custom_components.here_comes_the_bus.sensor import (
     HCBSensor,
     async_setup_entry,
 )
+
+if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
 
 
 @pytest.mark.parametrize("eta_enabled", [True, False])
@@ -53,12 +56,16 @@ async def test_sensor_setup_entry(hass: HomeAssistant, *, eta_enabled: bool) -> 
 
 async def test_sensor_properties() -> None:
     """Test the properties of the HCBSensor class."""
+    from datetime import time  # noqa: PLC0415
+
     coordinator = MagicMock()
+    coordinator.data = {}
     student = StudentData(
         first_name="Alice",
         student_id="student1",
         bus_name="Bus 123",
         speed=25,
+        am_school_arrival_time=time(7, 30, 5),
     )
     description = ENTITY_DESCRIPTIONS[0]  # "bus_name" sensor
     sensor = HCBSensor(coordinator, description, student)
@@ -71,6 +78,14 @@ async def test_sensor_properties() -> None:
     sensor = HCBSensor(coordinator, description, student)
     assert sensor.native_value == student.speed
     assert sensor.native_unit_of_measurement == "mph"
+
+    # Arrival time sensors return ISO-formatted strings or None
+    am_school = next(
+        d for d in ENTITY_DESCRIPTIONS if d.key == "am_school_arrival_time"
+    )
+    assert HCBSensor(coordinator, am_school, student).native_value == "07:30:05"
+    am_stop = next(d for d in ENTITY_DESCRIPTIONS if d.key == "am_stop_arrival_time")
+    assert HCBSensor(coordinator, am_stop, student).native_value is None
 
 
 async def test_sensor_coordinator_update_empty_data() -> None:

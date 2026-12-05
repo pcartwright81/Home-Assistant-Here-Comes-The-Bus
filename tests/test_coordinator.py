@@ -1,12 +1,16 @@
 """Tests for the Here Comes the Bus coordinator."""
 
 import logging
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from custom_components.here_comes_the_bus.const import (
@@ -22,6 +26,9 @@ from custom_components.here_comes_the_bus.coordinator import (
 )
 from custom_components.here_comes_the_bus.data import StudentData
 
+if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
+
 TIME_OF_DAY_COUNT = 3
 
 STUDENT_STOPS = [
@@ -30,16 +37,14 @@ STUDENT_STOPS = [
         time_of_day_id=TimeOfDay.AM,
         tier_start_time=time(6, 0),
         start_time=time(7, 15),
-        am_school_arrival_time=time(7, 0),
-        am_stopa_rrival_time=time(7, 15),
+        arrival_time=time(7, 0),
     ),
     MagicMock(
         stop_type="Stop",
         time_of_day_id=TimeOfDay.AM,
         tier_start_time=time(6, 0),
         start_time=time(7, 30),
-        am_school_arrival_time=time(7, 0),
-        am_stopa_rrival_time=time(7, 15),
+        arrival_time=time(7, 15),
     ),
 ]
 
@@ -48,32 +53,51 @@ LONGITUDE = -122.4194
 SPEED = 25
 
 
+def _make_entry(
+    *,
+    data: dict | None = None,
+    options: dict | None = None,
+    client: MagicMock | None = None,
+) -> MagicMock:
+    """Create a mock ConfigEntry ready for async_config_entry_first_refresh."""
+    entry = MagicMock()
+    entry.state = ConfigEntryState.SETUP_IN_PROGRESS
+    entry.entry_id = "test_entry"
+    entry.data = (
+        data
+        if data is not None
+        else {
+            CONF_SCHOOL_CODE: "test_school",
+            CONF_USERNAME: "test_user",
+            CONF_PASSWORD: "test_password",
+        }
+    )
+    entry.options = options if options is not None else {}
+    entry.runtime_data = MagicMock(client=client if client is not None else MagicMock())
+    return entry
+
+
 async def test_coordinator_init(hass: HomeAssistant) -> None:
     """Test coordinator initialization."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-        CONF_UPDATE_INTERVAL: 30,
-    }
+    config_entry = _make_entry(
+        data={
+            CONF_SCHOOL_CODE: "test_school",
+            CONF_USERNAME: "test_user",
+            CONF_PASSWORD: "test_password",
+            CONF_UPDATE_INTERVAL: 30,
+        }
+    )
     coordinator = HCBDataCoordinator(hass, config_entry)
     assert coordinator.name == DOMAIN
     assert coordinator.update_interval == timedelta(seconds=30)
+    assert coordinator.always_update is False
 
 
 async def test_async_config_entry_first_refresh(hass: HomeAssistant) -> None:
     """Test the async_config_entry_first_refresh method."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-    config_entry.runtime_data = MagicMock(client=MagicMock())  # Add a mock client
+    config_entry = _make_entry()
     coordinator = HCBDataCoordinator(hass, config_entry)
 
-    # Mock the client methods (access through config_entry)
     config_entry.runtime_data.client.get_school_id = AsyncMock(return_value="school_id")
     config_entry.runtime_data.client.get_parent_info = AsyncMock(
         return_value=MagicMock(
@@ -91,7 +115,7 @@ async def test_async_config_entry_first_refresh(hass: HomeAssistant) -> None:
     )
     config_entry.runtime_data.client.get_stop_info = AsyncMock(
         return_value=MagicMock(
-            vehicle_location=MagicMock(),
+            vehicle_location=MagicMock(log_time=dt_util.now()),
             student_stops=STUDENT_STOPS,
         )
     )
@@ -108,13 +132,7 @@ async def test_async_config_entry_first_refresh_skips_school_id_when_already_set
     hass: HomeAssistant,
 ) -> None:
     """Test first refresh does not request school id when already set."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-    config_entry.runtime_data = MagicMock(client=MagicMock())
+    config_entry = _make_entry()
     coordinator = HCBDataCoordinator(hass, config_entry)
     coordinator._school_id = "existing_school_id"
 
@@ -130,7 +148,7 @@ async def test_async_config_entry_first_refresh_skips_school_id_when_already_set
     )
     config_entry.runtime_data.client.get_stop_info = AsyncMock(
         return_value=MagicMock(
-            vehicle_location=MagicMock(),
+            vehicle_location=MagicMock(log_time=dt_util.now()),
             student_stops=STUDENT_STOPS,
         )
     )
@@ -146,13 +164,7 @@ async def test_async_config_entry_first_refresh_handles_existing_parent_id(
     hass: HomeAssistant,
 ) -> None:
     """Test first refresh handles when parent_id is already set."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-    config_entry.runtime_data = MagicMock(client=MagicMock())
+    config_entry = _make_entry()
     coordinator = HCBDataCoordinator(hass, config_entry)
     coordinator._school_id = "school_id"
     coordinator._parent_id = "parent_id"
@@ -173,7 +185,7 @@ async def test_async_config_entry_first_refresh_handles_existing_parent_id(
     )
     config_entry.runtime_data.client.get_stop_info = AsyncMock(
         return_value=MagicMock(
-            vehicle_location=MagicMock(),
+            vehicle_location=MagicMock(log_time=dt_util.now()),
             student_stops=STUDENT_STOPS,
         )
     )
@@ -190,13 +202,7 @@ async def test_async_config_entry_first_refresh_initializes_data_when_parent_id_
     hass: HomeAssistant,
 ) -> None:
     """Test first refresh initializes data when parent_id exists but data is missing."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-    config_entry.runtime_data = MagicMock(client=MagicMock())
+    config_entry = _make_entry()
     coordinator = HCBDataCoordinator(hass, config_entry)
     coordinator._school_id = "school_id"
     coordinator._parent_id = "parent_id"
@@ -214,7 +220,7 @@ async def test_async_config_entry_first_refresh_initializes_data_when_parent_id_
     )
     config_entry.runtime_data.client.get_stop_info = AsyncMock(
         return_value=MagicMock(
-            vehicle_location=MagicMock(),
+            vehicle_location=MagicMock(log_time=dt_util.now()),
             student_stops=STUDENT_STOPS,
         )
     )
@@ -229,17 +235,8 @@ async def test_async_config_entry_first_refresh_initializes_data_when_parent_id_
 
 
 async def test_async_update_data(hass: HomeAssistant) -> None:
-    """Test the _async_update_data method."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-
-    # Add a mock client to the config_entry
-    config_entry.runtime_data = MagicMock(client=MagicMock())
-
+    """Test the _async_update_data method returns updated snapshots without mutation."""
+    config_entry = _make_entry()
     coordinator = HCBDataCoordinator(hass, config_entry)
     coordinator._school_id = "school_id"
     coordinator._parent_id = "parent_id"
@@ -247,56 +244,38 @@ async def test_async_update_data(hass: HomeAssistant) -> None:
         "student1": StudentData(
             first_name="Alice",
             student_id="student1",
+            am_start_time=time(7, 0),
+            am_end_time=time(8, 0),
+            has_mid_stops=True,
+            mid_start_time=time(11, 0),
+            mid_end_time=time(12, 0),
+            pm_start_time=time(15, 0),
+            pm_end_time=time(16, 0),
         )
     }
-    coordinator.data["student1"].am_start_time = time(7, 0)
-    coordinator.data["student1"].am_end_time = time(8, 0)
-    coordinator.data["student1"].has_mid_stops = True
-    coordinator.data["student1"].mid_start_time = time(11, 0)
-    coordinator.data["student1"].mid_end_time = time(12, 0)
-    coordinator.data["student1"].pm_start_time = time(15, 0)
-    coordinator.data["student1"].pm_end_time = time(16, 0)
-    # Mock the client method (access through config_entry)
     config_entry.runtime_data.client.get_stop_info = AsyncMock(
         return_value=MagicMock(
-            vehicle_location=MagicMock(),
+            vehicle_location=MagicMock(log_time=dt_util.now()),
             student_stops=STUDENT_STOPS,
         )
     )
 
-    # Mock current time to be within AM range
-    with patch(
-        "homeassistant.util.dt.now",
-        return_value=dt_util.now().replace(
-            month=10, day=31, year=2024, hour=7, minute=30
-        ),
-    ):
-        await coordinator._async_update_data()
-
-    # Mock current time to be within MID range
-    with patch(
-        "homeassistant.util.dt.now",
-        return_value=dt_util.now().replace(
-            month=10, day=31, year=2024, hour=11, minute=30
-        ),
-    ):
-        await coordinator._async_update_data()
-
-    # Mock current time to be within PM range
-    with patch(
-        "homeassistant.util.dt.now",
-        return_value=dt_util.now().replace(
-            month=10, day=31, year=2024, hour=15, minute=30
-        ),
-    ):
-        await coordinator._async_update_data()
-    assert coordinator.data["student1"].log_time is not None
+    for hour in (7, 11, 15):
+        with patch(
+            "homeassistant.util.dt.now",
+            return_value=dt_util.now().replace(
+                month=10, day=31, year=2024, hour=hour, minute=30
+            ),
+        ):
+            updated = await coordinator._async_update_data()
+            assert updated["student1"].log_time is not None
+            coordinator.data = updated
 
 
 def test_update_vehicle_location_with_data(hass: HomeAssistant) -> None:
-    """Test _update_vehicle_location with valid vehicle_location data."""
+    """Test _update_vehicle_location with aware, naive, and None log_time values."""
     coordinator = HCBDataCoordinator(
-        hass=hass, config_entry=MagicMock(data={"update_interval": 20})
+        hass=hass, config_entry=_make_entry(data={"update_interval": 20})
     )
     student_data = StudentData(first_name="Alice", student_id="student1")
     dt_now = dt_util.now()
@@ -322,15 +301,25 @@ def test_update_vehicle_location_with_data(hass: HomeAssistant) -> None:
     assert student_data.latent is False
     assert student_data.latitude == LATITUDE
     assert student_data.longitude == LONGITUDE
-    assert student_data.log_time == dt_now
+    assert student_data.log_time == dt_util.as_local(dt_now)
     assert student_data.message_code == 1
     assert student_data.speed == SPEED
+
+    # Naive log_time receives default HA timezone
+    vehicle_location.log_time = datetime(2026, 9, 2, 7, 15)  # noqa: DTZ001
+    coordinator._update_vehicle_location(student_data, vehicle_location)
+    assert student_data.log_time.tzinfo == dt_util.get_default_time_zone()
+
+    # None log_time does not raise AttributeError
+    vehicle_location.log_time = None
+    coordinator._update_vehicle_location(student_data, vehicle_location)
+    assert student_data.log_time is None
 
 
 def test_update_vehicle_location_no_data(hass: HomeAssistant) -> None:
     """Test _update_vehicle_location with empty vehicle_location data."""
     coordinator = HCBDataCoordinator(
-        hass=hass, config_entry=MagicMock(data={"update_interval": 20})
+        hass=hass, config_entry=_make_entry(data={"update_interval": 20})
     )
     student_data = StudentData(first_name="Alice", student_id="student1")
 
@@ -676,17 +665,17 @@ def test_is_mid(hass: HomeAssistant) -> None:
     assert coordinator._is_mid(time(15, 0)) is False
 
 
-def test_is_pm(hass: HomeAssistant) -> None:
-    """Test the _is_pm method."""
+def test_adjust_time_clamps_within_day_and_missing_stop_type(
+    hass: HomeAssistant,
+) -> None:
+    """Clamping prevents midnight wrap-around and missing stop types return None."""
     coordinator = HCBDataCoordinator(
-        hass=hass, config_entry=MagicMock(data={"update_interval": 20})
+        hass=hass, config_entry=_make_entry(data={"update_interval": 20})
     )
-    assert coordinator._is_pm(time(7, 0)) is False
-    assert coordinator._is_pm(time(10, 0)) is False
-    assert coordinator._is_pm(time(12, 0)) is False
-    assert coordinator._is_pm(time(13, 30)) is True
-    assert coordinator._is_pm(time(15, 0)) is True
-    assert coordinator._is_pm(time(23, 59, 59)) is True
+    assert coordinator._adjust_time(time(0, 15), -30) == time(0, 0)
+    assert coordinator._adjust_time(time(23, 45), 30) == time(23, 59, 59)
+    assert coordinator._get_stop_time([STUDENT_STOPS[0]], "Stop") is None
+    assert coordinator._get_stop_time([STUDENT_STOPS[1]], "School") is None
 
 
 def test_student_is_moving_weekend(hass: HomeAssistant) -> None:
@@ -834,18 +823,12 @@ async def test_async_config_entry_first_refresh_initializes_school_and_parent_id
     hass: HomeAssistant,
 ) -> None:
     """Test that async_config_entry_first_refresh inits school_id and parent_id."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-    config_entry.runtime_data = MagicMock(client=MagicMock())  # Add a mock client
-    coordinator = HCBDataCoordinator(hass, config_entry)
+    config_entry = _make_entry()
+    client = config_entry.runtime_data.client
+    coordinator = HCBDataCoordinator(hass, config_entry, client=client)
 
-    # Mock the client methods (access through config_entry)
-    config_entry.runtime_data.client.get_school_id = AsyncMock(return_value="school_id")
-    config_entry.runtime_data.client.get_parent_info = AsyncMock(
+    client.get_school_id = AsyncMock(return_value="school_id")
+    client.get_parent_info = AsyncMock(
         return_value=MagicMock(
             account_id="parent_id",
             students=[
@@ -859,9 +842,9 @@ async def test_async_config_entry_first_refresh_initializes_school_and_parent_id
             ],
         )
     )
-    config_entry.runtime_data.client.get_stop_info = AsyncMock(
+    client.get_stop_info = AsyncMock(
         return_value=MagicMock(
-            vehicle_location=MagicMock(),
+            vehicle_location=MagicMock(log_time=dt_util.now()),
             student_stops=STUDENT_STOPS,
         )
     )
@@ -878,16 +861,9 @@ async def test_async_config_entry_first_refresh_updates_vehicle_location(
     hass: HomeAssistant,
 ) -> None:
     """Test that async_config_entry_first_refresh updates vehicle location."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-    config_entry.runtime_data = MagicMock(client=MagicMock())  # Add a mock client
+    config_entry = _make_entry()
     coordinator = HCBDataCoordinator(hass, config_entry)
 
-    # Mock the client methods (access through config_entry)
     config_entry.runtime_data.client.get_school_id = AsyncMock(return_value="school_id")
     config_entry.runtime_data.client.get_parent_info = AsyncMock(
         return_value=MagicMock(
@@ -933,7 +909,7 @@ async def test_async_config_entry_first_refresh_updates_vehicle_location(
     assert student_data.latent is False
     assert student_data.latitude == LATITUDE
     assert student_data.longitude == LONGITUDE
-    assert student_data.log_time == vehicle_location.log_time
+    assert student_data.log_time == dt_util.as_local(vehicle_location.log_time)
     assert student_data.message_code == 1
     assert student_data.speed == SPEED
 
@@ -941,14 +917,8 @@ async def test_async_config_entry_first_refresh_updates_vehicle_location(
 async def test_async_config_entry_first_refresh_logs_value_error(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Test first refresh logs ValueError raised while processing stops."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-    config_entry.runtime_data = MagicMock(client=MagicMock())
+    """Test first refresh logs ValueError and transient errors per period/student."""
+    config_entry = _make_entry()
     coordinator = HCBDataCoordinator(hass, config_entry)
 
     config_entry.runtime_data.client.get_school_id = AsyncMock(return_value="school_id")
@@ -956,35 +926,32 @@ async def test_async_config_entry_first_refresh_logs_value_error(
         return_value=MagicMock(
             account_id="parent_id",
             students=[MagicMock(first_name="Alice", student_id="student1")],
-            times=[MagicMock(id=TimeOfDay.AM)],
+            times=[MagicMock(id=TimeOfDay.AM), MagicMock(id=TimeOfDay.PM)],
         )
     )
     config_entry.runtime_data.client.get_stop_info = AsyncMock(
-        side_effect=ValueError("Stop lookup failed")
+        side_effect=[
+            ValueError("Stop lookup failed"),
+            aiohttp.ClientError("Transient failure"),
+        ]
     )
 
-    with caplog.at_level(logging.ERROR):
+    with caplog.at_level(logging.WARNING):
         await coordinator.async_config_entry_first_refresh()
 
     assert coordinator._school_id == "school_id"
     assert coordinator._parent_id == "parent_id"
     assert "Stop lookup failed" in caplog.text
+    assert "Transient failure" in caplog.text
 
 
 async def test_async_config_entry_first_refresh_handles_no_mid_stops(
     hass: HomeAssistant,
 ) -> None:
     """Test that async_config_entry_first_refresh handles no mid stops."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-    config_entry.runtime_data = MagicMock(client=MagicMock())  # Add a mock client
+    config_entry = _make_entry()
     coordinator = HCBDataCoordinator(hass, config_entry)
 
-    # Mock the client methods (access through config_entry)
     config_entry.runtime_data.client.get_school_id = AsyncMock(return_value="school_id")
     config_entry.runtime_data.client.get_parent_info = AsyncMock(
         return_value=MagicMock(
@@ -1000,34 +967,16 @@ async def test_async_config_entry_first_refresh_handles_no_mid_stops(
             ],
         )
     )
-    config_entry.runtime_data.client.get_stop_info = AsyncMock(
-        side_effect=[
-            MagicMock(
-                vehicle_location=MagicMock(),
-                student_stops=STUDENT_STOPS,
-            ),
-            MagicMock(
-                vehicle_location=MagicMock(),
-                student_stops=[],
-            ),
-            MagicMock(
-                vehicle_location=MagicMock(),
-                student_stops=STUDENT_STOPS,
-            ),
-            MagicMock(
-                vehicle_location=MagicMock(),
-                student_stops=STUDENT_STOPS,
-            ),
-            MagicMock(
-                vehicle_location=MagicMock(),
-                student_stops=[],
-            ),
-            MagicMock(
-                vehicle_location=MagicMock(),
-                student_stops=STUDENT_STOPS,
-            ),
-        ]
-    )
+
+    async def stop_info(
+        _school: str, _parent: str, _student: str, tod: str
+    ) -> MagicMock:
+        return MagicMock(
+            vehicle_location=MagicMock(log_time=dt_util.now()),
+            student_stops=[] if tod == TimeOfDay.MID else STUDENT_STOPS,
+        )
+
+    config_entry.runtime_data.client.get_stop_info = AsyncMock(side_effect=stop_info)
 
     await coordinator.async_config_entry_first_refresh()
 
@@ -1038,17 +987,10 @@ async def test_async_config_entry_first_refresh_handles_no_mid_stops(
 async def test_async_config_entry_first_refresh_handles_no_stops_returned(
     hass: HomeAssistant,
 ) -> None:
-    """Test that async_config_entry_first_refresh handles no mid stops."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-    config_entry.runtime_data = MagicMock(client=MagicMock())  # Add a mock client
+    """Test that async_config_entry_first_refresh handles empty stops cleanly."""
+    config_entry = _make_entry()
     coordinator = HCBDataCoordinator(hass, config_entry)
 
-    # Mock the client methods (access through config_entry)
     config_entry.runtime_data.client.get_school_id = AsyncMock(return_value="school_id")
     config_entry.runtime_data.client.get_parent_info = AsyncMock(
         return_value=MagicMock(
@@ -1077,13 +1019,7 @@ async def test_async_config_entry_first_refresh_continues_after_unassigned_stude
     hass: HomeAssistant,
 ) -> None:
     """Test that one student without stops does not abort other students."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-    config_entry.runtime_data = MagicMock(client=MagicMock())
+    config_entry = _make_entry()
     coordinator = HCBDataCoordinator(hass, config_entry)
 
     config_entry.runtime_data.client.get_school_id = AsyncMock(return_value="school_id")
@@ -1097,12 +1033,16 @@ async def test_async_config_entry_first_refresh_continues_after_unassigned_stude
             times=[MagicMock(id=TimeOfDay.AM)],
         )
     )
-    config_entry.runtime_data.client.get_stop_info = AsyncMock(
-        side_effect=[
-            MagicMock(vehicle_location=None, student_stops=[]),
-            MagicMock(vehicle_location=None, student_stops=STUDENT_STOPS),
-        ]
-    )
+
+    async def stop_info(
+        _school: str, _parent: str, student_id: str, _tod: str
+    ) -> MagicMock:
+        return MagicMock(
+            vehicle_location=None,
+            student_stops=[] if student_id == "student1" else STUDENT_STOPS,
+        )
+
+    config_entry.runtime_data.client.get_stop_info = AsyncMock(side_effect=stop_info)
 
     await coordinator.async_config_entry_first_refresh()
 
@@ -1118,14 +1058,8 @@ async def test_async_config_entry_first_refresh_handles_invalid_stops(
 ) -> None:
     """Log invalid stop data and still initialize each student's ETA state."""
     hass.config.components.add("recorder")
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-    client = MagicMock()
-    config_entry.runtime_data = MagicMock(client=client)
+    config_entry = _make_entry()
+    client = config_entry.runtime_data.client
     client.get_school_id = AsyncMock(return_value="school_id")
     client.get_parent_info = AsyncMock(
         return_value=MagicMock(
@@ -1157,18 +1091,88 @@ async def test_async_config_entry_first_refresh_handles_invalid_stops(
         assert student.eta_estimate.reason == "no_destination"
 
 
+async def test_async_setup_auth_and_connection_errors(hass: HomeAssistant) -> None:
+    """Verify setup maps network errors to NotReady and bad auth to AuthFailed."""
+    # Network failure on get_school_id -> ConfigEntryNotReady
+    entry = _make_entry()
+    entry.runtime_data.client.get_school_id = AsyncMock(
+        side_effect=aiohttp.ClientError("offline")
+    )
+    coordinator = HCBDataCoordinator(hass, entry)
+    with pytest.raises(ConfigEntryNotReady):
+        await coordinator.async_config_entry_first_refresh()
+
+    # Empty school_id -> ConfigEntryAuthFailed
+    entry = _make_entry()
+    entry.runtime_data.client.get_school_id = AsyncMock(return_value="")
+    coordinator = HCBDataCoordinator(hass, entry)
+    with pytest.raises(ConfigEntryAuthFailed):
+        await coordinator.async_config_entry_first_refresh()
+
+    # Network failure on get_parent_info -> ConfigEntryNotReady
+    entry = _make_entry()
+    entry.runtime_data.client.get_school_id = AsyncMock(return_value="school_id")
+    entry.runtime_data.client.get_parent_info = AsyncMock(
+        side_effect=TimeoutError("timed out")
+    )
+    coordinator = HCBDataCoordinator(hass, entry)
+    with pytest.raises(ConfigEntryNotReady):
+        await coordinator.async_config_entry_first_refresh()
+
+    # Empty account_id -> ConfigEntryAuthFailed
+    entry = _make_entry()
+    entry.runtime_data.client.get_school_id = AsyncMock(return_value="school_id")
+    entry.runtime_data.client.get_parent_info = AsyncMock(
+        return_value=MagicMock(account_id="")
+    )
+    coordinator = HCBDataCoordinator(hass, entry)
+    with pytest.raises(ConfigEntryAuthFailed):
+        await coordinator.async_config_entry_first_refresh()
+
+
+async def test_async_setup_uses_fallback_location_when_active_period_absent(
+    hass: HomeAssistant,
+) -> None:
+    """Fall back to any available vehicle_location when active period is absent."""
+    entry = _make_entry()
+    entry.runtime_data.client.get_school_id = AsyncMock(return_value="school_id")
+    entry.runtime_data.client.get_parent_info = AsyncMock(
+        return_value=MagicMock(
+            account_id="parent_id",
+            students=[MagicMock(first_name="Alice", student_id="student1")],
+            times=[MagicMock(id=TimeOfDay.AM)],
+        )
+    )
+    entry.runtime_data.client.get_stop_info = AsyncMock(
+        return_value=MagicMock(
+            vehicle_location=MagicMock(
+                address="Fallback Rd",
+                name="Bus 9",
+                display_on_map=True,
+                heading="S",
+                ignition=True,
+                latent=False,
+                latitude=LATITUDE,
+                longitude=LONGITUDE,
+                log_time=datetime(2026, 9, 2, 15, 0, tzinfo=UTC),
+                message_code=1,
+                speed=10,
+            ),
+            student_stops=STUDENT_STOPS,
+        )
+    )
+    coordinator = HCBDataCoordinator(hass, entry)
+    with patch(
+        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        return_value=datetime(2026, 9, 2, 15, 0, tzinfo=UTC),
+    ):
+        await coordinator.async_config_entry_first_refresh()
+    assert coordinator.data["student1"].address == "Fallback Rd"
+
+
 async def test_async_update_data_student_not_moving(hass: HomeAssistant) -> None:
     """Test the _async_update_data method when student is not moving."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-
-    # Add a mock client to the config_entry
-    config_entry.runtime_data = MagicMock(client=MagicMock())
-
+    config_entry = _make_entry()
     coordinator = HCBDataCoordinator(hass, config_entry)
     coordinator._school_id = "school_id"
     coordinator._parent_id = "parent_id"
@@ -1176,20 +1180,17 @@ async def test_async_update_data_student_not_moving(hass: HomeAssistant) -> None
         "student1": StudentData(
             first_name="Alice",
             student_id="student1",
+            am_start_time=time(7, 0),
+            am_end_time=time(8, 0),
+            has_mid_stops=True,
+            mid_start_time=time(11, 0),
+            mid_end_time=time(12, 0),
+            pm_start_time=time(15, 0),
+            pm_end_time=time(16, 0),
         )
     }
-    coordinator.data["student1"].am_start_time = time(7, 0)
-    coordinator.data["student1"].am_end_time = time(8, 0)
-    coordinator.data["student1"].has_mid_stops = True
-    coordinator.data["student1"].mid_start_time = time(11, 0)
-    coordinator.data["student1"].mid_end_time = time(12, 0)
-    coordinator.data["student1"].pm_start_time = time(15, 0)
-    coordinator.data["student1"].pm_end_time = time(16, 0)
-
-    # Mock the client method (access through config_entry)
     config_entry.runtime_data.client.get_stop_info = AsyncMock()
 
-    # Mock current time to be outside all ranges
     with patch(
         "homeassistant.util.dt.now",
         return_value=dt_util.now().replace(hour=9, minute=0),
@@ -1197,21 +1198,13 @@ async def test_async_update_data_student_not_moving(hass: HomeAssistant) -> None
         data = await coordinator._async_update_data()
 
     assert config_entry.runtime_data.client.get_stop_info.call_count == 0
-    assert data == coordinator.data
+    assert data["student1"].student_id == "student1"
+    assert data is not coordinator.data
 
 
 async def test_async_update_data_student_moving(hass: HomeAssistant) -> None:
     """Test the _async_update_data method when student is moving."""
-    config_entry = MagicMock()
-    config_entry.data = {
-        CONF_SCHOOL_CODE: "test_school",
-        CONF_USERNAME: "test_user",
-        CONF_PASSWORD: "test_password",
-    }
-
-    # Add a mock client to the config_entry
-    config_entry.runtime_data = MagicMock(client=MagicMock())
-
+    config_entry = _make_entry()
     coordinator = HCBDataCoordinator(hass, config_entry)
     coordinator._school_id = "school_id"
     coordinator._parent_id = "parent_id"
@@ -1219,25 +1212,22 @@ async def test_async_update_data_student_moving(hass: HomeAssistant) -> None:
         "student1": StudentData(
             first_name="Alice",
             student_id="student1",
+            am_start_time=time(7, 0),
+            am_end_time=time(8, 0),
+            has_mid_stops=True,
+            mid_start_time=time(11, 0),
+            mid_end_time=time(12, 0),
+            pm_start_time=time(15, 0),
+            pm_end_time=time(16, 0),
         )
     }
-    coordinator.data["student1"].am_start_time = time(7, 0)
-    coordinator.data["student1"].am_end_time = time(8, 0)
-    coordinator.data["student1"].has_mid_stops = True
-    coordinator.data["student1"].mid_start_time = time(11, 0)
-    coordinator.data["student1"].mid_end_time = time(12, 0)
-    coordinator.data["student1"].pm_start_time = time(15, 0)
-    coordinator.data["student1"].pm_end_time = time(16, 0)
-
-    # Mock the client method (access through config_entry)
     config_entry.runtime_data.client.get_stop_info = AsyncMock(
         return_value=MagicMock(
-            vehicle_location=MagicMock(),
+            vehicle_location=MagicMock(log_time=dt_util.now()),
             student_stops=STUDENT_STOPS,
         )
     )
 
-    # Mock current time to be within AM range
     with patch(
         "homeassistant.util.dt.now",
         return_value=dt_util.now().replace(
@@ -1247,20 +1237,49 @@ async def test_async_update_data_student_moving(hass: HomeAssistant) -> None:
         data = await coordinator._async_update_data()
 
     assert config_entry.runtime_data.client.get_stop_info.call_count == 1
-    assert data == coordinator.data
-    assert coordinator.data["student1"].log_time is not None
+    assert data["student1"].log_time is not None
+
+
+async def test_async_update_data_raises_update_failed_when_all_moving_fail(
+    hass: HomeAssistant,
+) -> None:
+    """All moving student API failures raise UpdateFailed."""
+    config_entry = _make_entry()
+    coordinator = HCBDataCoordinator(hass, config_entry)
+    coordinator._school_id = "school_id"
+    coordinator._parent_id = "parent_id"
+    coordinator.data = {
+        "student1": StudentData(
+            first_name="Alice",
+            student_id="student1",
+            am_start_time=time(7, 0),
+            am_end_time=time(8, 0),
+        )
+    }
+    config_entry.runtime_data.client.get_stop_info = AsyncMock(
+        side_effect=aiohttp.ClientError("service unavailable")
+    )
+    with (
+        patch(
+            "homeassistant.util.dt.now",
+            return_value=dt_util.now().replace(
+                month=10, day=31, year=2024, hour=7, minute=30
+            ),
+        ),
+        pytest.raises(UpdateFailed),
+    ):
+        await coordinator._async_update_data()
 
 
 async def test_disabled_estimates_skip_history_and_keep_reported_data(
     hass: HomeAssistant,
 ) -> None:
     """Disabled estimates never initialize history, even during active polling."""
-    entry = MagicMock(
+    entry = _make_entry(
         data={CONF_SCHOOL_CODE: "school", CONF_USERNAME: "user", CONF_PASSWORD: "pass"},
         options={CONF_ARRIVAL_ESTIMATES: False},
     )
-    client = MagicMock()
-    entry.runtime_data = MagicMock(client=client)
+    client = entry.runtime_data.client
     client.get_school_id = AsyncMock(return_value="school_id")
     client.get_parent_info = AsyncMock(
         return_value=MagicMock(
@@ -1273,8 +1292,8 @@ async def test_disabled_estimates_skip_history_and_keep_reported_data(
         return_value=MagicMock(vehicle_location=None, student_stops=STUDENT_STOPS)
     )
     with (
-        patch("custom_components.here_comes_the_bus.coordinator.History") as history,
-        patch("custom_components.here_comes_the_bus.coordinator.Store") as store,
+        patch("custom_components.here_comes_the_bus.eta_manager.History") as history,
+        patch("custom_components.here_comes_the_bus.eta_manager.Store") as store,
     ):
         coordinator = HCBDataCoordinator(hass, entry)
         await coordinator.async_config_entry_first_refresh()
@@ -1289,5 +1308,5 @@ async def test_disabled_estimates_skip_history_and_keep_reported_data(
     assert result["student1"].am_start_time == time(6, 45)
     assert result["student1"].eta_stops == {}
     assert result["student1"].eta_estimate is None
-    assert coordinator._eta_journeys == {}
+    assert coordinator.eta._journeys == {}
     assert coordinator.eta_history is None

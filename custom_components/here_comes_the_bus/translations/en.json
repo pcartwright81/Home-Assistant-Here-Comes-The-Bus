@@ -6,16 +6,27 @@
           "username": "Username",
           "password": "Password",
           "school_code": "School Code",
-          "add_device_tracker": "Add Device Tracker",
-          "add_sensors": "Add Sensors",
           "update_interval": "Update Interval (s)",
           "start_time_offset": "Start time offset (minutes)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate Here Comes The Bus",
+        "description": "Update your Here Comes The Bus credentials.",
+        "data": {
+          "username": "Username",
+          "password": "Password"
         }
       }
     },
     "error": {
-      "cannot_connect": "Error connecting to here comes the bus, check your input and try again.",
+      "cannot_connect": "Error connecting to Here Comes The Bus, check your connection and try again.",
+      "invalid_auth": "Invalid school code, username, or password.",
       "unknown": "Unknown error."
+    },
+    "abort": {
+      "already_configured": "Account is already configured.",
+      "reauth_successful": "Reauthentication was successful."
     }
   },
   "options": {
@@ -36,6 +47,7 @@
         "description": "Choose the direction the bus travels as it reaches the stop. Use Automatic to learn from past trips.",
         "data": {
           "am": "Morning pickup",
+          "mid": "Midday",
           "pm": "Afternoon drop-off"
         }
       }

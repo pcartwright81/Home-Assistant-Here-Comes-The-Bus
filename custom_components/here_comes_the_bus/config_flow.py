@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
+import aiohttp
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
-from hcb_soap_client.hcb_soap_client import HcbSoapClient
+from hcb_soap_client.hcb_soap_client import HcbApiError, HcbSoapClient
 from homeassistant import config_entries
-from homeassistant.auth.providers.homeassistant import InvalidAuth
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import selector
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import (
     CONF_DIRECTIONS,
@@ -21,6 +26,23 @@ from .const import (
     HERE_COMES_THE_BUS,
     LOGGER,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+
+class CannotConnectError(HomeAssistantError):
+    """Error to indicate we cannot connect to Here Comes The Bus."""
+
+
+class InvalidAuthError(HomeAssistantError):
+    """Error to indicate invalid Here Comes The Bus credentials."""
+
+
+MIN_UPDATE_INTERVAL = 10
+MAX_UPDATE_INTERVAL = 3600
+MIN_START_TIME_OFFSET = -180
+MAX_START_TIME_OFFSET = 180
 
 DIRECTION_CHOICES = {
     "auto": "Automatic",
@@ -35,13 +57,25 @@ DIRECTION_CHOICES = {
 }
 
 TITLE = HERE_COMES_THE_BUS
+PASSWORD_SELECTOR = selector.TextSelector(
+    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+)
+START_TIME_OFFSET_VALIDATOR = vol.All(
+    vol.Coerce(int),
+    vol.Range(min=MIN_START_TIME_OFFSET, max=MAX_START_TIME_OFFSET),
+)
 DATA_SCHEMA = vol.Schema(
     {
-        vol.Required(CONF_USERNAME): cv.string,
-        vol.Required(CONF_PASSWORD): cv.string,
-        vol.Required(CONF_SCHOOL_CODE): cv.string,
-        vol.Optional(CONF_UPDATE_INTERVAL, default=20): cv.positive_int,
-        vol.Optional(CONF_START_TIME_OFFSET, default=DEFAULT_START_TIME_OFFSET): int,
+        vol.Required(CONF_USERNAME): selector.TextSelector(),
+        vol.Required(CONF_PASSWORD): PASSWORD_SELECTOR,
+        vol.Required(CONF_SCHOOL_CODE): selector.TextSelector(),
+        vol.Optional(CONF_UPDATE_INTERVAL, default=20): vol.All(
+            vol.Coerce(int),
+            vol.Range(min=MIN_UPDATE_INTERVAL, max=MAX_UPDATE_INTERVAL),
+        ),
+        vol.Optional(
+            CONF_START_TIME_OFFSET, default=DEFAULT_START_TIME_OFFSET
+        ): START_TIME_OFFSET_VALIDATOR,
     }
 )
 
@@ -49,7 +83,7 @@ DATA_SCHEMA = vol.Schema(
 class HCBConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Here Comes The Bus."""
 
-    VERSION = 1
+    VERSION = 2
 
     @staticmethod
     @callback
@@ -61,40 +95,114 @@ class HCBConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(
         self,
-        user_input: dict | None = None,
+        user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
         """Handle a flow initialized by the user."""
-        _errors = {}
+        errors: dict[str, str] = {}
         if user_input is not None:
+            cleaned = {
+                **user_input,
+                CONF_USERNAME: user_input[CONF_USERNAME].strip(),
+                CONF_SCHOOL_CODE: user_input[CONF_SCHOOL_CODE].strip(),
+            }
             try:
-                _ = await self.test_credentials(user_input)
-            except InvalidAuth:
-                _errors["base"] = "invalid_auth"
+                account_id = await self.test_credentials(cleaned)
+            except CannotConnectError:
+                errors["base"] = "cannot_connect"
+            except InvalidAuthError:
+                errors["base"] = "invalid_auth"
             except Exception:  # noqa: BLE001
                 LOGGER.exception("Unexpected exception")
-                _errors["base"] = "unknown"
+                errors["base"] = "unknown"
             else:
+                await self.async_set_unique_id(
+                    f"{cleaned[CONF_SCHOOL_CODE].lower()}_{account_id}"
+                )
+                self._abort_if_unique_id_configured()
                 return self.async_create_entry(
                     title=TITLE,
-                    data=user_input,
+                    data=cleaned,
                 )
 
         return self.async_show_form(
             step_id="user",
             data_schema=DATA_SCHEMA,
-            errors=_errors,
+            errors=errors,
         )
 
-    async def test_credentials(self, user_input: dict) -> bool:
-        """Validate credentials."""
-        client = HcbSoapClient()
-        school_id = await client.get_school_id(user_input[CONF_SCHOOL_CODE])
-        account_info = await client.get_parent_info(
-            school_id=school_id,
-            username=user_input[CONF_USERNAME],
-            password=user_input[CONF_PASSWORD],
+    async def async_step_reauth(
+        self, _entry_data: Mapping[str, Any]
+    ) -> config_entries.ConfigFlowResult:
+        """Handle reauthentication when credentials become invalid."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Confirm updated credentials for an existing entry."""
+        reauth_entry = self._get_reauth_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            updated = {
+                CONF_USERNAME: user_input[CONF_USERNAME].strip(),
+                CONF_PASSWORD: user_input[CONF_PASSWORD],
+            }
+            try:
+                await self.test_credentials({**reauth_entry.data, **updated})
+            except CannotConnectError:
+                errors["base"] = "cannot_connect"
+            except InvalidAuthError:
+                errors["base"] = "invalid_auth"
+            except Exception:  # noqa: BLE001
+                LOGGER.exception("Unexpected exception during reauth")
+                errors["base"] = "unknown"
+            else:
+                return self.async_update_reload_and_abort(
+                    reauth_entry, data_updates=updated
+                )
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_USERNAME,
+                        default=reauth_entry.data.get(CONF_USERNAME, ""),
+                    ): selector.TextSelector(),
+                    vol.Required(CONF_PASSWORD): PASSWORD_SELECTOR,
+                }
+            ),
+            errors=errors,
         )
-        return account_info.account_id != ""
+
+    async def test_credentials(self, user_input: dict[str, Any]) -> str:
+        """Validate credentials and return the verified account ID."""
+        school_code = user_input[CONF_SCHOOL_CODE].strip()
+        username = user_input[CONF_USERNAME].strip()
+        password = user_input[CONF_PASSWORD]
+        if not school_code or not username or not password:
+            raise InvalidAuthError
+        session = (
+            async_get_clientsession(self.hass) if getattr(self, "hass", None) else None
+        )
+        client = HcbSoapClient(session=session)
+        try:
+            school_id = await client.get_school_id(school_code)
+        except (HcbApiError, aiohttp.ClientError, TimeoutError, OSError) as err:
+            raise CannotConnectError from err
+        if not school_id:
+            raise InvalidAuthError
+        try:
+            account_info = await client.get_parent_info(
+                school_id=school_id,
+                username=username,
+                password=password,
+            )
+        except (HcbApiError, aiohttp.ClientError, TimeoutError, OSError) as err:
+            raise CannotConnectError from err
+        if not account_info or not account_info.account_id:
+            raise InvalidAuthError
+        return account_info.account_id
 
 
 class HCBOptionsFlow(config_entries.OptionsFlow):
@@ -102,11 +210,11 @@ class HCBOptionsFlow(config_entries.OptionsFlow):
 
     def __init__(self) -> None:
         """Keep pending options local until all requested steps are complete."""
-        self._options: dict = {}
+        self._options: dict[str, Any] = {}
         self._student_id = ""
 
     async def async_step_init(
-        self, user_input: dict | None = None
+        self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
         """Configure independent completion and announcement controls."""
         if user_input is not None:
@@ -115,7 +223,7 @@ class HCBOptionsFlow(config_entries.OptionsFlow):
             if self._student_id:
                 return await self.async_step_directions()
             return self.async_create_entry(title="", data=self._options)
-        schema = {
+        schema: dict[vol.Marker, Any] = {
             vol.Optional(
                 key, default=self.config_entry.options.get(key, default)
             ): cv.boolean
@@ -131,9 +239,9 @@ class HCBOptionsFlow(config_entries.OptionsFlow):
                     ),
                 ),
             )
-        ] = int
+        ] = START_TIME_OFFSET_VALIDATOR
         runtime = getattr(self.config_entry, "runtime_data", None)
-        students = getattr(getattr(runtime, "coordinator", None), "data", {})
+        students = getattr(getattr(runtime, "coordinator", None), "data", None) or {}
         if students:
             schema[vol.Optional("student_id", default="")] = vol.In(
                 {
@@ -147,9 +255,9 @@ class HCBOptionsFlow(config_entries.OptionsFlow):
         return self.async_show_form(step_id="init", data_schema=vol.Schema(schema))
 
     async def async_step_directions(
-        self, user_input: dict | None = None
+        self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
-        """Set separate AM and PM approach directions for the selected student."""
+        """Set separate approach directions for the selected student's periods."""
         if user_input is not None:
             directions = {
                 **self._options.get(CONF_DIRECTIONS, {}),
@@ -159,6 +267,14 @@ class HCBOptionsFlow(config_entries.OptionsFlow):
                 title="", data={**self._options, CONF_DIRECTIONS: directions}
             )
         current = self._options.get(CONF_DIRECTIONS, {}).get(self._student_id, {})
+        runtime = getattr(self.config_entry, "runtime_data", None)
+        students = getattr(getattr(runtime, "coordinator", None), "data", None) or {}
+        student = students.get(self._student_id)
+        periods = (
+            ("am", "mid", "pm")
+            if student is not None and student.has_mid_stops
+            else ("am", "pm")
+        )
         return self.async_show_form(
             step_id="directions",
             data_schema=vol.Schema(
@@ -166,7 +282,7 @@ class HCBOptionsFlow(config_entries.OptionsFlow):
                     vol.Optional(period, default=current.get(period, "auto")): vol.In(
                         DIRECTION_CHOICES
                     )
-                    for period in ("am", "pm")
+                    for period in periods
                 }
             ),
         )

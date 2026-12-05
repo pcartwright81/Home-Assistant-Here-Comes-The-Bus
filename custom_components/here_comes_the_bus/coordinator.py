@@ -1,46 +1,40 @@
 """Coordinator file for Here comes the bus Home assistant integration."""
 
-import json
+from __future__ import annotations
+
+import asyncio
 from calendar import SATURDAY
 from dataclasses import replace
 from datetime import datetime, time, timedelta
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
-from hcb_soap_client.stop_response import StudentStop, VehicleLocation
+import aiohttp
+from hcb_soap_client.hcb_soap_client import HcbApiError, HcbSoapClient
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.storage import Store
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .const import (
-    CONF_ARRIVAL_ESTIMATES,
-    CONF_DIRECTIONS,
-    CONF_INFER_STOP,
     CONF_SCHOOL_CODE,
     CONF_START_TIME_OFFSET,
-    CONF_STOP_ANNOUNCEMENTS,
     CONF_UPDATE_INTERVAL,
-    DEFAULT_ETA_OPTIONS,
     DEFAULT_START_TIME_OFFSET,
     DOMAIN,
     LOGGER,
 )
 from .data import HCBConfigEntry, StudentData
-from .eta import (
-    DIRECTION_DEGREES,
-    MAX_AGE,
-    MAX_GAP,
-    Estimate,
-    Journey,
-    Point,
-    Stop,
-    completed_trip,
-    reported_trip,
-    street_name,
-    valid_coordinates,
-)
-from .eta_history import History
+from .eta import Stop, valid_coordinates
+from .eta_manager import ETAManager
+
+if TYPE_CHECKING:
+    from hcb_soap_client.stop_response import StudentStop, VehicleLocation
+    from homeassistant.core import HomeAssistant
+
+    from .eta_history import History
+
+MAX_CONCURRENT_REQUESTS = 4
 
 
 class TimeOfDay(StrEnum):
@@ -51,134 +45,255 @@ class TimeOfDay(StrEnum):
     PM = "6E7A050E-0295-4200-8EDC-3611BB5DE1C1"
 
 
-class HCBDataCoordinator(DataUpdateCoordinator):
+class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
     """Define a data coordinator."""
 
-    def __init__(self, hass: HomeAssistant, config_entry: HCBConfigEntry) -> None:
+    config_entry: HCBConfigEntry
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        config_entry: HCBConfigEntry,
+        client: HcbSoapClient | None = None,
+    ) -> None:
         """Initialize the coordinator."""
         super().__init__(
             hass,
             LOGGER,
-            # Name of the data. For logging purposes.
+            config_entry=config_entry,
             name=DOMAIN,
-            # Polling interval. Will only be polled if there are subscribers.
             update_interval=timedelta(
                 seconds=config_entry.data.get(CONF_UPDATE_INTERVAL, 20)
             ),
-            # Set always_update to `False` if the data returned from the
-            # api can be compared via `__eq__` to avoid duplicate updates
-            # being dispatched to listeners
-            always_update=True,  # This has to be true.  But why?
+            always_update=False,
         )
+        self._client = client
         self._school_id: str = ""
         self._parent_id: str = ""
-        self.config_entry = config_entry
-        self.data: dict[str, StudentData]
-        self.eta_enabled = (
-            config_entry.options.get(
-                CONF_ARRIVAL_ESTIMATES, DEFAULT_ETA_OPTIONS[CONF_ARRIVAL_ESTIMATES]
-            )
-            is not False
-        )
-        self.eta_history = (
-            History(hass, config_entry.entry_id) if self.eta_enabled else None
-        )
-        self._eta_journeys: dict[tuple, Journey] = {}
-        self._eta_suppressed: set[str] = set()
-        self._eta_arrived: set[str] = set()
-        self._eta_reported: set[str] = set()
-        self._eta_reports: dict[str, time | None] = {}
-        self._eta_store = (
-            Store(hass, 1, f"{DOMAIN}.eta_completed.{config_entry.entry_id}")
-            if self.eta_enabled
-            else None
-        )
-        self._eta_day = None
-        self._eta_save_pending = False
+        self.data: dict[str, StudentData] = {}
+        self.eta = ETAManager(hass, config_entry)
+        self._setup_just_completed = False
 
-    async def async_config_entry_first_refresh(self) -> None:  # noqa: PLR0912
-        """Handle the first refresh."""
+    @property
+    def _api_client(self) -> HcbSoapClient:
+        """Return the injected SOAP client, falling back to entry runtime_data."""
+        if self._client is not None:
+            return self._client
+        return self.config_entry.runtime_data.client
+
+    @property
+    def eta_enabled(self) -> bool:
+        """Return whether arrival estimates are enabled."""
+        return self.eta.enabled
+
+    @property
+    def eta_history(self) -> History | None:
+        """Return the ETA history loader when estimates are enabled."""
+        return self.eta.history
+
+    async def _async_setup(self) -> None:
+        """Initialize school/parent identifiers and discover student schedules once."""
         if self.eta_enabled:
-            await self._async_load_eta_completion()
-        user_info = None
-        if self._school_id == "":
-            self._school_id = await self.config_entry.runtime_data.client.get_school_id(
-                self.config_entry.data[CONF_SCHOOL_CODE]
-            )
-        if self._parent_id == "":
-            user_info = await self.config_entry.runtime_data.client.get_parent_info(
-                self._school_id,
-                self.config_entry.data[CONF_USERNAME],
-                self.config_entry.data[CONF_PASSWORD],
-            )
-            self._parent_id = user_info.account_id
-            self.data = {}
-            # first get the list of students and add them to the data
-            for student in user_info.students:
-                student_data = StudentData(student.first_name, student.student_id)
-                self.data[student.student_id] = student_data
-        else:
-            user_info = await self.config_entry.runtime_data.client.get_parent_info(
-                self._school_id,
-                self.config_entry.data[CONF_USERNAME],
-                self.config_entry.data[CONF_PASSWORD],
-            )
-            if not hasattr(self, "data") or self.data is None:
-                self.data = {}
-                for student in user_info.students:
-                    student_data = StudentData(student.first_name, student.student_id)
-                    self.data[student.student_id] = student_data
+            await self.eta.async_load_completion()
         try:
-            # this fails during specific hours
-            for student_data in self.data.values():
-                # next get the stops for each time.
-                for time_of_day in user_info.times:
-                    stop_response = (
-                        await self.config_entry.runtime_data.client.get_stop_info(
-                            self._school_id,
-                            self._parent_id,
-                            student_data.student_id,
-                            time_of_day.id,
-                        )
-                    )
-                    if time_of_day.id == TimeOfDay.AM:
-                        self._update_vehicle_location(
-                            student_data, stop_response.vehicle_location
-                        )
-                    elif time_of_day.id == TimeOfDay.MID:
-                        student_data.has_mid_stops = any(stop_response.student_stops)
-                        if not student_data.has_mid_stops:
-                            continue
-                    self._update_stops(student_data, stop_response.student_stops)
-        except ValueError as e:
-            LOGGER.error(e)
+            if not self._school_id:
+                self._school_id = await self._api_client.get_school_id(
+                    self.config_entry.data[CONF_SCHOOL_CODE]
+                )
+        except (HcbApiError, aiohttp.ClientError, TimeoutError, OSError) as err:
+            msg = f"Unable to connect to Here Comes The Bus: {err}"
+            raise UpdateFailed(msg) from err
+
+        if not self._school_id:
+            msg = "Invalid Here Comes The Bus school code"
+            raise ConfigEntryAuthFailed(msg)
+
+        try:
+            user_info = await self._api_client.get_parent_info(
+                self._school_id,
+                self.config_entry.data[CONF_USERNAME],
+                self.config_entry.data[CONF_PASSWORD],
+            )
+        except (HcbApiError, aiohttp.ClientError, TimeoutError, OSError) as err:
+            msg = f"Unable to connect to Here Comes The Bus: {err}"
+            raise UpdateFailed(msg) from err
+
+        if not user_info or not user_info.account_id:
+            msg = "Invalid Here Comes The Bus credentials"
+            raise ConfigEntryAuthFailed(msg)
+
+        self._parent_id = user_info.account_id
+        students: dict[str, StudentData] = (
+            {
+                sid: replace(student, eta_stops=dict(student.eta_stops))
+                for sid, student in self.data.items()
+            }
+            if self.data
+            else {
+                student.student_id: StudentData(student.first_name, student.student_id)
+                for student in user_info.students
+            }
+        )
+        active_tod = self._get_time_of_day_id(dt_util.now().time())
+        semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
+
+        await asyncio.gather(
+            *(
+                self._async_load_student_schedule(
+                    student, user_info.times, active_tod, semaphore
+                )
+                for student in students.values()
+            )
+        )
+        self.data = students
+        self._setup_just_completed = True
         LOGGER.debug("Initialization Complete")
-        for student in self.data.values():
-            await self._async_update_eta(student)
+
+    async def _async_load_student_schedule(
+        self,
+        student_data: StudentData,
+        times: list,
+        active_tod: str,
+        semaphore: asyncio.Semaphore,
+    ) -> None:
+        """Load AM/MID/PM stop schedules for a single student with fault isolation."""
+        fallback_location: VehicleLocation | None = None
+        active_location_set = False
+        for time_of_day in times:
+            try:
+                async with semaphore:
+                    stop_response = await self._api_client.get_stop_info(
+                        self._school_id,
+                        self._parent_id,
+                        student_data.student_id,
+                        time_of_day.id,
+                    )
+            except ValueError as err:
+                LOGGER.error(
+                    "Failed fetching %s stops for %s: %s",
+                    time_of_day.id,
+                    student_data.student_id,
+                    err,
+                )
+                continue
+            except (HcbApiError, aiohttp.ClientError, TimeoutError, OSError) as err:
+                LOGGER.warning(
+                    "Temporary error fetching %s stops for %s: %s",
+                    time_of_day.id,
+                    student_data.student_id,
+                    err,
+                )
+                continue
+
+            if time_of_day.id == active_tod:
+                self._update_vehicle_location(
+                    student_data, stop_response.vehicle_location
+                )
+                active_location_set = True
+            elif (
+                fallback_location is None and stop_response.vehicle_location is not None
+            ):
+                fallback_location = stop_response.vehicle_location
+
+            if time_of_day.id == TimeOfDay.MID:
+                student_data.has_mid_stops = any(stop_response.student_stops)
+                if not student_data.has_mid_stops:
+                    continue
+            try:
+                self._update_stops(student_data, stop_response.student_stops)
+            except ValueError as err:
+                LOGGER.error(
+                    "Invalid %s stop payload for %s: %s",
+                    time_of_day.id,
+                    student_data.student_id,
+                    err,
+                )
+        if not active_location_set and fallback_location is not None:
+            self._update_vehicle_location(student_data, fallback_location)
 
     async def _async_update_data(self) -> dict[str, StudentData]:
-        # Iterate through each student and update their data
-        for student_data in self.data.values():
-            if not self._student_is_moving(student_data):
-                await self._async_update_eta(student_data)
-                continue
-            # Fetch stop information from the HCB service
-            stops = await self.config_entry.runtime_data.client.get_stop_info(
-                self._school_id,
-                self._parent_id,
-                student_data.student_id,
-                self._get_time_of_day_id(dt_util.now().time()),
-            )
-            # Update the student's data with the retrieved information
-            self._update_vehicle_location(student_data, stops.vehicle_location)
-            self._update_stops(student_data, stops.student_stops)
-            await self._async_update_eta(student_data)
+        """Refresh moving students concurrently and return fresh data snapshots."""
+        now = dt_util.now()
+        if self._setup_just_completed:
+            self._setup_just_completed = False
+            updated = {
+                sid: replace(student, eta_stops=dict(student.eta_stops))
+                for sid, student in self.data.items()
+            }
+            for student in updated.values():
+                await self._async_update_eta(student, now=now)
+            return updated
 
-        return self.data  # Return the updated data dictionary
+        semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
+        moving_attempted = 0
+        moving_failed = 0
 
-    def _student_is_moving(self, student_data: StudentData) -> bool:
+        async def _refresh_student(
+            student_id: str, current: StudentData
+        ) -> tuple[str, StudentData]:
+            nonlocal moving_attempted, moving_failed
+            snapshot = replace(current, eta_stops=dict(current.eta_stops))
+            moving = self._student_is_moving(snapshot, now)
+            if moving:
+                moving_attempted += 1
+                try:
+                    async with semaphore:
+                        stops = await self._api_client.get_stop_info(
+                            self._school_id,
+                            self._parent_id,
+                            snapshot.student_id,
+                            self._get_time_of_day_id(now.time()),
+                        )
+                    self._update_vehicle_location(snapshot, stops.vehicle_location)
+                    self._update_stops(snapshot, stops.student_stops)
+                except (
+                    HcbApiError,
+                    aiohttp.ClientError,
+                    TimeoutError,
+                    OSError,
+                    ValueError,
+                ) as err:
+                    moving_failed += 1
+                    LOGGER.warning(
+                        "Unable to refresh bus data for %s: %s",
+                        snapshot.student_id,
+                        err,
+                    )
+            await self._async_update_eta(snapshot, now=now, moving=moving)
+            return student_id, snapshot
+
+        pairs = await asyncio.gather(
+            *(_refresh_student(sid, s) for sid, s in self.data.items())
+        )
+        if moving_attempted and moving_failed == moving_attempted:
+            msg = "Unable to refresh Here Comes The Bus data for any active student"
+            raise UpdateFailed(msg)
+        return dict(pairs)
+
+    async def _async_update_eta(
+        self,
+        student: StudentData,
+        *,
+        now: datetime | None = None,
+        moving: bool | None = None,
+    ) -> None:
+        """Delegate ETA update for a student snapshot to ETAManager."""
+        current_time = now if now is not None else dt_util.now()
+        is_moving = (
+            moving
+            if moving is not None
+            else self._student_is_moving(student, current_time)
+        )
+        period = self._period_name(current_time.time())
+        await self.eta.async_update_student(
+            student, moving=is_moving, period=period, now=current_time
+        )
+
+    def _student_is_moving(
+        self, student_data: StudentData, now: datetime | None = None
+    ) -> bool:
         """Check to see if the student should be moving on the bus."""
-        dt_now = dt_util.now()
+        dt_now = now if now is not None else dt_util.now()
         time_now = dt_now.time()
 
         if dt_now.weekday() >= SATURDAY:
@@ -191,6 +306,14 @@ class HCBDataCoordinator(DataUpdateCoordinator):
             return student_data.mid_start_time <= time_now <= student_data.mid_end_time
 
         return student_data.pm_start_time <= time_now <= student_data.pm_end_time
+
+    def _localize_log_time(self, log_time: datetime | None) -> datetime | None:
+        """Attach or convert log_time into the local HA timezone safely."""
+        if log_time is None:
+            return None
+        if log_time.tzinfo is not None:
+            return dt_util.as_local(log_time)
+        return log_time.replace(tzinfo=dt_util.get_default_time_zone())
 
     def _update_vehicle_location(
         self, student_data: StudentData, vehicle_location: VehicleLocation | None
@@ -205,9 +328,7 @@ class HCBDataCoordinator(DataUpdateCoordinator):
             student_data.latent = vehicle_location.latent
             student_data.latitude = vehicle_location.latitude
             student_data.longitude = vehicle_location.longitude
-            student_data.log_time = vehicle_location.log_time.replace(
-                tzinfo=dt_util.now().tzinfo
-            )
+            student_data.log_time = self._localize_log_time(vehicle_location.log_time)
             student_data.message_code = vehicle_location.message_code
             student_data.speed = vehicle_location.speed
         else:
@@ -227,7 +348,7 @@ class HCBDataCoordinator(DataUpdateCoordinator):
         self, student_data: StudentData, stops: list[StudentStop]
     ) -> None:
         """Update student data with information from the provided stops."""
-        if not stops or len(stops) == 0:
+        if not stops:
             LOGGER.debug(
                 "No stops assigned for student %s; skipping stop-time update",
                 student_data.first_name,
@@ -271,8 +392,11 @@ class HCBDataCoordinator(DataUpdateCoordinator):
         destination = next((stop for stop in stops if stop.stop_type == "Stop"), None)
         if destination is None:
             return
-        if not isinstance(destination.latitude, int | float) or not isinstance(
-            destination.longitude, int | float
+        if (
+            isinstance(destination.latitude, bool)
+            or isinstance(destination.longitude, bool)
+            or not isinstance(destination.latitude, int | float)
+            or not isinstance(destination.longitude, int | float)
         ):
             return
         if valid_coordinates(destination.latitude, destination.longitude):
@@ -284,294 +408,13 @@ class HCBDataCoordinator(DataUpdateCoordinator):
                 self._get_end_time(stops),
             )
 
-    async def _async_load_eta_completion(self) -> None:
-        """Restore today's completed visits so restarts cannot rearm alerts."""
-        try:
-            saved = await self._eta_store.async_load() or {}
-        except OSError:
-            LOGGER.warning("Unable to read bus ETA completion state", exc_info=True)
-            return
-        today = dt_util.now().date()
-        if saved.get("day") == today.isoformat():
-            self._eta_day = today
-            self._eta_arrived = set(saved.get("visits", []))
-            self._eta_reported = set(saved.get("reported", []))
-            self._eta_suppressed = set(saved.get("suppressed", []))
-
-    def _reset_eta_cycle(self, now: datetime) -> None:
-        """Drop runtime state at the next local day."""
-        if self._eta_day != now.date():
-            self._eta_journeys.clear()
-            self._eta_suppressed.clear()
-            self._eta_arrived.clear()
-            self._eta_reported.clear()
-            self._eta_reports.clear()
-            self._eta_day = now.date()
-
-    def _set_eta_done(
-        self, student: StudentData, trips: int = 0, *, reported: bool = False
-    ) -> None:
-        """Expose a latched completion separately from an unknown ETA."""
-        student.stop_eta = 0.0
-        student.stop_visit_inferred = None if reported else True
-        student.eta_status = "done"
-        student.eta_announcements_allowed = False
-        student.eta_estimate = Estimate(
-            source="reported_arrival" if reported else "inferred_stop",
-            trips=trips,
-            available_trips=trips,
-            reason="completed",
-        )
-
-    async def _async_save_eta_completion(
-        self, now: datetime, *, retry: bool = False
-    ) -> None:
-        """Persist both latches independently; silence does not imply boarding."""
-        if retry and not self._eta_save_pending:
-            return
-        self._eta_save_pending = True
-        try:
-            await self._eta_store.async_save(
-                {
-                    "day": now.date().isoformat(),
-                    "visits": sorted(self._eta_arrived),
-                    "reported": sorted(self._eta_reported),
-                    "suppressed": sorted(self._eta_suppressed),
-                }
-            )
-        except OSError:
-            LOGGER.warning(
-                "Unable to save bus ETA completion state; will retry next update",
-                exc_info=True,
-            )
-        else:
-            self._eta_save_pending = False
-
-    def _eta_options(
-        self, student: StudentData, period: str
-    ) -> tuple[bool, bool, float | None]:
-        """Resolve shared switches and this student's period-specific direction."""
-        infer_stop = (
-            self.config_entry.options.get(
-                CONF_INFER_STOP, DEFAULT_ETA_OPTIONS[CONF_INFER_STOP]
-            )
-            is True
-        )
-        stop_announcements = (
-            self.config_entry.options.get(
-                CONF_STOP_ANNOUNCEMENTS, DEFAULT_ETA_OPTIONS[CONF_STOP_ANNOUNCEMENTS]
-            )
-            is True
-        )
-        override = DIRECTION_DEGREES.get(
-            self.config_entry.options.get(CONF_DIRECTIONS, {})
-            .get(student.student_id, {})
-            .get(period)
-        )
-        return infer_stop, stop_announcements, override
-
-    async def _async_update_eta(  # noqa: PLR0911, PLR0915
-        self, student: StudentData
-    ) -> None:
-        """Compute the active trip countdown without making extra cloud requests."""
-        if not self.eta_enabled:
-            return
-        now = dt_util.now()
-        student.stop_eta = None
-        student.eta_announcements_allowed = False
-        student.eta_status = "unknown"
-        student.eta_estimate = Estimate()
-        student.eta_period = None
-        student.stop_visit_inferred = None
-        if "recorder" not in self.hass.config.components:
-            student.eta_estimate = Estimate(reason="recorder_disabled")
-            return
-        self._reset_eta_cycle(now)
-        await self._async_save_eta_completion(now, retry=True)
-        moving = self._student_is_moving(student)
-        period = (
-            "am"
-            if self._is_am(now.time())
-            else "mid"
-            if self._is_mid(now.time())
-            else "pm"
-        )
-        if not moving:
-            elapsed = [
-                (stop.start, name)
-                for name, stop in student.eta_stops.items()
-                if stop.start <= now.time()
-            ]
-            period = max(elapsed)[1] if elapsed else period
-        stop = student.eta_stops.get(period)
-        if stop is None:
-            student.eta_estimate = Estimate(reason="no_destination")
-            return
-        student.eta_period = period
-        key = (student.student_id, period, stop)
-        completion_key = json.dumps(
-            (student.student_id, period, stop.stop_id, stop.latitude, stop.longitude)
-        )
-        infer_stop, stop_announcements, override = self._eta_options(student, period)
-        await self._async_reported_completion(
-            student, period, stop, now, completion_key, key, override
-        )
-        if completion_key in self._eta_reported or (
-            infer_stop and completion_key in self._eta_arrived
-        ):
-            self._set_eta_done(student, reported=completion_key in self._eta_reported)
-            return
-        if stop_announcements and completion_key in self._eta_suppressed:
-            student.eta_status = "passed"
-        stamp = student.log_time
-        reason = self._eta_position_reason(student, stop, now, moving=moving)
-        if reason is not None:
-            student.eta_estimate = Estimate(reason=reason)
-            return
-        point = Point(
-            stamp,
-            student.latitude,
-            student.longitude,
-            student.speed,
-            street_name(student.address),
-        )
-        journey = self._eta_journeys.setdefault(key, Journey())
-        if (
-            journey.visit.last is not None
-            and point.timestamp < journey.visit.last.timestamp
-        ):
-            student.eta_estimate = Estimate(reason="gps_out_of_order")
-            return
-        trips = await self.eta_history.async_trips(student, period, stop, now, override)
-        result, stopped, passed = journey.observe(point, stop, trips, override)
-        if infer_stop:
-            student.stop_visit_inferred = False
-            if stopped:
-                await self._async_inferred_completion(
-                    student,
-                    period,
-                    stop,
-                    now,
-                    journey,
-                    override,
-                    completion_key,
-                    suppress=stop_announcements,
-                )
-                self._set_eta_done(student, len(trips))
-                return
-        if stop_announcements and (passed or completion_key in self._eta_suppressed):
-            if completion_key not in self._eta_suppressed:
-                self._eta_suppressed.add(completion_key)
-                await self._async_save_eta_completion(now)
-            student.eta_status = "passed"
-            student.eta_estimate = Estimate(
-                source="final_approach_passed",
-                trips=len(trips),
-                available_trips=len(trips),
-                reason="passed",
-            )
-            return
-        self._set_eta_estimate(student, result)
-
-    def _set_eta_estimate(self, student: StudentData, result: Estimate) -> None:
-        """Publish the estimate while withholding divergent voice predictions."""
-        now = dt_util.now()
-        student.eta_estimate = result
-        student.stop_eta = result.minutes(now)
-        if result.arrival is not None and student.stop_eta is None:
-            student.eta_estimate = replace(result, reason="prediction_expired")
-        if student.stop_eta is not None:
-            student.eta_status = (
-                "projecting" if result.reason == "projected" else "tracking"
-            )
-            student.eta_announcements_allowed = (
-                student.stop_eta > 0
-                and result.confidence not in ("divergent", "projected")
-            )
-
-    def _eta_position_reason(
-        self,
-        student: StudentData,
-        stop: Stop,
-        now: datetime,
-        *,
-        moving: bool,
-    ) -> str | None:
-        """Distinguish service, visibility, validity, and freshness failures."""
-        stamp = student.log_time
-        if not moving or (
-            stamp is not None and not stop.start <= stamp.time() <= stop.end
-        ):
-            return "outside_service_window"
-        if student.display_on_map is not True:
-            return "gps_hidden"
-        if (
-            student.latent is not False
-            or student.latitude is None
-            or student.longitude is None
-            or not valid_coordinates(student.latitude, student.longitude)
-        ):
-            return "gps_invalid"
-        if stamp is None or not timedelta(0) <= now - stamp <= MAX_AGE:
-            return "gps_stale"
-        return None
-
-    async def _async_inferred_completion(  # noqa: PLR0913, PLR0917
-        self,
-        student: StudentData,
-        period: str,
-        stop: Stop,
-        now: datetime,
-        journey: Journey,
-        direction: float | None,
-        completion_key: str,
-        *,
-        suppress: bool,
-    ) -> None:
-        """Archive an inferred approach and persist its independent completion latch."""
-        trip = completed_trip(journey.recorded, stop, direction)
-        if trip is not None:
-            await self.eta_history.async_remember(
-                student, period, stop, now, trip, direction
-            )
-        self._eta_arrived.add(completion_key)
-        if suppress:
-            self._eta_suppressed.add(completion_key)
-        await self._async_save_eta_completion(now)
-
-    async def _async_reported_completion(  # noqa: PLR0913, PLR0917
-        self,
-        student: StudentData,
-        period: str,
-        stop: Stop,
-        now: datetime,
-        completion_key: str,
-        journey_key: tuple,
-        direction: float | None,
-    ) -> None:
-        """Require a new report and recent approach, never yesterday's time alone."""
-        if completion_key in self._eta_reported:
-            return
-        report = getattr(student, f"{period}_stop_arrival_time")
-        changed = (
-            completion_key in self._eta_reports
-            and self._eta_reports[completion_key] != report
-        )
-        self._eta_reports[completion_key] = report
-        if not changed or report is None:
-            return
-        arrival = datetime.combine(now.date(), report, now.tzinfo)
-        journey = self._eta_journeys.get(journey_key)
-        if journey is None or not timedelta(0) <= now - arrival <= MAX_GAP:
-            return
-        trip = reported_trip(journey.recorded, stop, arrival, direction)
-        if trip is None:
-            return
-        self._eta_reported.add(completion_key)
-        await self._async_save_eta_completion(now)
-        await self.eta_history.async_remember(
-            student, period, stop, now, trip, direction
-        )
+    def _period_name(self, check_time: time) -> str:
+        """Return 'am', 'mid', or 'pm' for a local time."""
+        if self._is_am(check_time):
+            return "am"
+        if self._is_mid(check_time):
+            return "mid"
+        return "pm"
 
     def _get_time_of_day_id(self, check_time: time) -> str:
         """Get the time of day ID based on the given time."""
@@ -582,10 +425,14 @@ class HCBDataCoordinator(DataUpdateCoordinator):
         return TimeOfDay.PM
 
     def _adjust_time(self, base_time: time, delta_minutes: int) -> time:
-        """Adjust a time by adding or subtracting minutes."""
+        """Adjust a time by delta_minutes, clamped to the same local day."""
         dummy_date = dt_util.now().date()
-        dt_combined = datetime.combine(dummy_date, base_time)
-        return (dt_combined + timedelta(minutes=delta_minutes)).time()
+        adjusted = datetime.combine(dummy_date, base_time) + timedelta(
+            minutes=delta_minutes
+        )
+        day_start = datetime.combine(dummy_date, time.min)
+        day_end = datetime.combine(dummy_date, time(23, 59, 59))
+        return min(max(adjusted, day_start), day_end).time()
 
     @property
     def _start_time_offset(self) -> int:
@@ -597,7 +444,7 @@ class HCBDataCoordinator(DataUpdateCoordinator):
             if isinstance(source, dict) and CONF_START_TIME_OFFSET in source:
                 try:
                     return int(source[CONF_START_TIME_OFFSET])
-                except (ValueError, TypeError):
+                except ValueError, TypeError:
                     pass
         return DEFAULT_START_TIME_OFFSET
 
@@ -614,8 +461,8 @@ class HCBDataCoordinator(DataUpdateCoordinator):
         return self._adjust_time(latest, 30)
 
     def _get_stop_time(self, stops: list[StudentStop], stop_type: str) -> time | None:
-        stop_stops = [stop for stop in stops if stop.stop_type == stop_type]
-        return self._fix_time(stop_stops[0].arrival_time)
+        match = next((stop for stop in stops if stop.stop_type == stop_type), None)
+        return self._fix_time(match.arrival_time) if match is not None else None
 
     def _is_am(self, check_time: time) -> bool:
         """Return True if the time is between midnight and 10:00 AM, False otherwise."""
@@ -624,10 +471,6 @@ class HCBDataCoordinator(DataUpdateCoordinator):
     def _is_mid(self, check_time: time) -> bool:
         """Return True if the time is between 10:00 AM and 1:30 PM, False otherwise."""
         return time(10) <= check_time < time(13, 30)
-
-    def _is_pm(self, check_time: time) -> bool:
-        """Return True if the time is between 1:30 PM and midnight, False otherwise."""
-        return time(13, 30) <= check_time <= time(23, 59, 59)
 
     def _fix_time(self, input_time: time | None) -> time | None:
         """

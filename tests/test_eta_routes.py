@@ -424,10 +424,10 @@ async def test_pass_cutoff_is_not_pickup_and_survives_reload(
     restarted = HCBDataCoordinator(hass, entry)
     restarted.eta_history.async_trips = AsyncMock(return_value=quick_trips())
     with patch(
-        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        "custom_components.here_comes_the_bus.eta_manager.dt_util.now",
         return_value=BASE,
     ):
-        await restarted._async_load_eta_completion()
+        await restarted.eta.async_load_completion()
     await update(
         restarted, replace(quick_points()[0], timestamp=BASE + timedelta(hours=1))
     )

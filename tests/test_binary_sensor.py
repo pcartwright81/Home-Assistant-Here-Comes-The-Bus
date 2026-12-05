@@ -1,10 +1,9 @@
 """Tests for the Here Comes The Bus binary sensor."""
 
-from collections.abc import Generator
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.core import HomeAssistant
 
 from custom_components.here_comes_the_bus.binary_sensor import (
     ENTITY_DESCRIPTIONS,
@@ -12,8 +11,12 @@ from custom_components.here_comes_the_bus.binary_sensor import (
     _message_code_to_bool,
     async_setup_entry,
 )
-from custom_components.here_comes_the_bus.const import BUS
 from custom_components.here_comes_the_bus.data import StudentData
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
+    from homeassistant.core import HomeAssistant
 
 
 @pytest.fixture(autouse=True)
@@ -67,15 +70,18 @@ async def test_binary_sensor_setup_entry(
 async def test_binary_sensor_properties() -> None:
     """Test the properties of the HCBBinarySensor class."""
     coordinator = AsyncMock()
+    coordinator.data = {}
     student = StudentData(first_name="Alice", student_id="student1", ignition=True)
     description = ENTITY_DESCRIPTIONS[0]
     sensor = HCBBinarySensor(coordinator, description, student)
 
-    assert sensor.name == f"{student.first_name} {BUS} {description.name}"
-    assert sensor.unique_id == f"{student.first_name}_{BUS}_{description.key}".lower()
+    assert sensor.has_entity_name is True
+    assert sensor.name == description.name
+    assert sensor.unique_id == f"{student.student_id}_{description.key}".lower()
     assert sensor.device_class == description.device_class
-    assert sensor.is_on is True
+    # Reading icon before is_on must reflect live state without stale caching.
     assert sensor.icon == description.icon_on
+    assert sensor.is_on is True
 
     student.ignition = False
     coordinator.data = {student.student_id: student}
@@ -84,8 +90,8 @@ async def test_binary_sensor_properties() -> None:
         sensor._handle_coordinator_update()
         mock_write_state.assert_called_once()  # Verify async_write_ha_state is called
 
-    assert sensor.is_on is False
     assert sensor.icon == description.icon
+    assert sensor.is_on is False
 
 
 async def test_binary_sensor_no_value_fn() -> None:
