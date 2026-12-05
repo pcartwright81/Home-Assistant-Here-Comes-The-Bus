@@ -1,22 +1,26 @@
 """Support for Here comes the bus binary sensors."""
 
-from collections.abc import Callable
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
     BinarySensorEntityDescription,
 )
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import ETA_ENTITY_KEYS
-from .coordinator import HCBDataCoordinator
-from .data import HCBConfigEntry, StudentData
 from .entity import HCBEntity
 
-type StateType = str | int | float | None
-DEFAULT_ICON = "def_icon"
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from homeassistant.core import HomeAssistant
+    from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+    from .coordinator import HCBDataCoordinator
+    from .data import HCBConfigEntry, StudentData
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -101,18 +105,16 @@ class HCBBinarySensor(HCBEntity, BinarySensorEntity):
     ) -> None:
         """Pass coordinator to CoordinatorEntity."""
         super().__init__(coordinator, student, description)
-        self._is_on: bool | None = None
 
     @property
     def is_on(self) -> bool | None:
         """Return true if the binary sensor is on."""
-        self._is_on = self.entity_description.value_fn(self.student)
-        return self._is_on
+        return self.entity_description.value_fn(self.student)
 
     @property
     def icon(self) -> str | None:
         """Return the icon to use in the frontend."""
-        if self._is_on:
+        if self.is_on:
             return self.entity_description.icon_on
         return self.entity_description.icon
 
@@ -128,10 +130,3 @@ class HCBBinarySensor(HCBEntity, BinarySensorEntity):
             and self.student.eta_period in ("am", "pm")
             else None,
         }
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Handle updated data from the coordinator."""
-        if self.student.student_id in self.coordinator.data:
-            self.student = self.coordinator.data[self.student.student_id]
-            self.async_write_ha_state()

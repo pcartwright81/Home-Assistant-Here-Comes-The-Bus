@@ -1,8 +1,7 @@
 """Test the device tracker module."""
 
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
-
-from homeassistant.core import HomeAssistant
 
 from custom_components.here_comes_the_bus.data import (
     StudentData,  # pylint: disable=import-outside-toplevel
@@ -12,6 +11,9 @@ from custom_components.here_comes_the_bus.device_tracker import (  # pylint: dis
     HCBTracker,
     async_setup_entry,
 )
+
+if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
 
 
 async def test_device_tracker_setup_entry(hass: HomeAssistant) -> None:

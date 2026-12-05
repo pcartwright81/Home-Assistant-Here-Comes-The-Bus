@@ -33,7 +33,6 @@ if TYPE_CHECKING:
 
 HISTORY_DAYS = 14
 MAX_TRIPS = 10
-QUERY_CHUNK = timedelta(minutes=15)
 
 
 class History:
@@ -64,12 +63,12 @@ class History:
         entity_id = self._entity_id("device_tracker", student, "location")
         if entity_id is None:
             return []
-        saved_key = archive_key(student.student_id, period, stop, direction)
+        saved_key = archive_key(student.student_id, period, stop)
         try:
             await self.archive.async_load()
         except OSError:
             LOGGER.warning("Unable to read bus ETA archive", exc_info=True)
-        archived = self.archive.trips(saved_key, now)
+        archived = self.archive.trips(saved_key, now, stop=stop, direction=direction)
         if "recorder" not in self.hass.config.components:
             return archived
         # Recorder installs its database dependencies when it starts.
@@ -95,14 +94,18 @@ class History:
                     arrival_id,
                 )
                 await self.archive.async_merge(saved_key, learned, now)
-                self.cache[key] = self.archive.trips(saved_key, now)
-            except (SQLAlchemyError, OSError):
+                self.cache[key] = self.archive.trips(
+                    saved_key, now, stop=stop, direction=direction
+                )
+            except SQLAlchemyError, OSError:
                 self.retry_after[key] = now + timedelta(minutes=15)
                 LOGGER.warning(
                     "Unable to refresh bus ETA history; using available archived trips",
                     exc_info=True,
                 )
-                return self.archive.trips(saved_key, now)
+                return self.archive.trips(
+                    saved_key, now, stop=stop, direction=direction
+                )
             # A changed stop must never reuse the previous destination's model.
             for old in list(self.cache):
                 if old[:2] == key[:2] and old != key:
@@ -110,12 +113,17 @@ class History:
         return self.cache[key]
 
     def _entity_id(self, domain: str, student: StudentData, key: str) -> str | None:
-        """Resolve this entry's entity, including user-assigned entity IDs."""
+        """Resolve this entry's entity using student_id, falling back to legacy IDs."""
         registry = er.async_get(self.hass)
-        unique_id = f"{student.first_name}_{BUS}_{key}".lower()
-        entity_id = registry.async_get_entity_id(domain, DOMAIN, unique_id)
-        entry = registry.async_get(entity_id) if entity_id else None
-        return entity_id if entry and entry.config_entry_id == self.entry_id else None
+        for unique_id in (
+            f"{student.student_id}_{key}".lower(),
+            f"{student.first_name}_{BUS}_{key}".lower(),
+        ):
+            entity_id = registry.async_get_entity_id(domain, DOMAIN, unique_id)
+            entry = registry.async_get(entity_id) if entity_id else None
+            if entry and entry.config_entry_id == self.entry_id:
+                return entity_id
+        return None
 
     async def async_remember(  # noqa: PLR0913, PLR0917
         self,
@@ -144,99 +152,70 @@ class History:
         speed_id: str | None = None,
         arrival_id: str | None = None,
     ) -> list[Trip]:
-        """Stream completed windows into bounded trips on recorder's worker."""
-        from homeassistant.components.recorder.history import (  # noqa: PLC0415
-            get_significant_states,
-        )
-
+        """Load each completed weekday window in a single Recorder query."""
+        local_tz = dt_util.get_default_time_zone()
         trips = []
         for offset in range(1, HISTORY_DAYS + 1):
             day = now.date() - timedelta(days=offset)
             if day.weekday() >= SATURDAY:
                 continue
-            start = dt_util.as_utc(datetime.combine(day, stop.start, now.tzinfo))
-            end = dt_util.as_utc(datetime.combine(day, stop.end, now.tzinfo))
+            local_start = datetime.combine(day, stop.start, local_tz)
+            start = dt_util.as_utc(local_start)
+            end = dt_util.as_utc(datetime.combine(day, stop.end, local_tz))
+            points, arrival_states = self._day_data(
+                entity_id, start, end, log_id, speed_id, arrival_id
+            )
             trip = None
-            if arrival_id:
-                states = get_significant_states(
-                    self.hass,
-                    start,
-                    end,
-                    [arrival_id],
-                    include_start_time_state=False,
-                    significant_changes_only=True,
-                    minimal_response=False,
-                    no_attributes=False,
-                )
-                arrival = reported_arrival(
-                    states.get(arrival_id, []), dt_util.as_local(start)
-                )
+            if arrival_states:
+                arrival = reported_arrival(arrival_states, local_start)
                 if arrival is not None:
-                    trip = reported_trip(
-                        self._day_points(
-                            entity_id,
-                            start,
-                            arrival + timedelta(microseconds=1),
-                            log_id,
-                            speed_id,
-                        ),
-                        stop,
-                        arrival,
-                        direction,
-                    )
+                    trip = reported_trip(points, stop, arrival, direction)
             if trip is None:
-                trip = completed_trip(
-                    self._day_points(entity_id, start, end, log_id, speed_id),
-                    stop,
-                    direction,
-                )
+                trip = completed_trip(points, stop, direction)
             if trip is not None:
                 trips.append(trip)
             if len(trips) == MAX_TRIPS:
                 break
         return trips
 
-    def _day_points(
+    def _day_data(  # noqa: PLR0913, PLR0917
         self,
         entity_id: str,
         start: datetime,
         end: datetime,
         log_id: str | None,
         speed_id: str | None,
-    ) -> Iterable[Point]:
-        """Keep only one small raw query in memory, including across legacy joins."""
+        arrival_id: str | None,
+    ) -> tuple[list[Point], list[State]]:
+        """Query one service window at once and materialize bounded points."""
         from homeassistant.components.recorder.history import (  # noqa: PLC0415
             get_significant_states,
         )
 
-        last_location = []
-        last_speed = []
-        entity_ids = [item for item in (entity_id, log_id, speed_id) if item]
-        while start < end:
-            until = min(start + QUERY_CHUNK, end)
-            states = get_significant_states(
-                self.hass,
-                start - timedelta(microseconds=1),
-                until,
-                entity_ids,
-                include_start_time_state=False,
-                significant_changes_only=False,
-                minimal_response=False,
-                no_attributes=False,
-            )
-            locations = last_location + states.get(entity_id, [])
-            speeds = last_speed + (states.get(speed_id, []) if speed_id else [])
-            last_location = locations[-1:]
-            last_speed = speeds[-1:]
-            if log_id and states.get(log_id):
-                yield from recorder_points(
-                    align_legacy_fixes(locations, states[log_id], speeds)
-                )
-            else:
-                yield from recorder_points(states.get(entity_id, []))
-            # Explicitly release raw states before fetching the next chunk.
-            del states, locations, speeds
-            start = until
+        entity_ids = [
+            item for item in (entity_id, log_id, speed_id, arrival_id) if item
+        ]
+        states = get_significant_states(
+            self.hass,
+            start,
+            end,
+            entity_ids,
+            include_start_time_state=False,
+            significant_changes_only=False,
+            minimal_response=False,
+            no_attributes=False,
+        )
+        locations = states.get(entity_id, [])
+        speeds = states.get(speed_id, []) if speed_id else []
+        logs = states.get(log_id, []) if log_id else []
+        source = (
+            align_legacy_fixes(locations, logs, speeds)
+            if log_id and logs
+            else locations
+        )
+        points = list(recorder_points(source))
+        arrival_states = states.get(arrival_id, []) if arrival_id else []
+        return points, arrival_states
 
 
 def reported_arrival(states: list[State], day: datetime) -> datetime | None:

@@ -128,7 +128,11 @@ async def test_reported_completion_persists_without_inferred_boarding(
         assert not student.eta_announcements_allowed
         coordinator.eta_history.async_remember.assert_awaited_once()
         restarted = HCBDataCoordinator(hass, entry)
-        await restarted._async_load_eta_completion()
+        with patch(
+            "custom_components.here_comes_the_bus.eta_manager.dt_util.now",
+            return_value=arrival,
+        ):
+            await restarted.eta.async_load_completion()
         await restarted._async_update_eta(student)
         assert student.eta_status == "done"
         assert student.eta_estimate.source == "reported_arrival"
@@ -184,6 +188,9 @@ async def test_archive_survives_reload_and_bounds_training(hass: HomeAssistant) 
     """Persist capped examples, replace inference with reports, and exclude today."""
     archive = Archive(hass, "archive")
     key = archive_key("s", "am", STOP, None)
+    # Changing window or direction must keep the same physical archive key
+    shifted_stop = replace(STOP, start=STOP.start.replace(hour=5))
+    assert archive_key("s", "am", shifted_stop, 180.0) == key
     examples = [
         completed_trip(approach(BASE - timedelta(days=i)), STOP) for i in range(-1, 66)
     ]
@@ -208,7 +215,10 @@ async def test_archive_survives_reload_and_bounds_training(hass: HomeAssistant) 
         == reported.points
     )
     assert restored.trips(key, BASE + timedelta(days=100)) == []
+    # Empty merge for a new stop must not wipe existing archived history
     changed = archive_key("s", "am", replace(STOP, stop_id="new"), None)
+    await restored.async_merge(changed, [], BASE)
+    assert key in restored.records
     await restored.async_merge(changed, [reported], BASE)
     assert key not in restored.records
     assert len(restored.records[changed]) == 1
@@ -217,20 +227,46 @@ async def test_archive_survives_reload_and_bounds_training(hass: HomeAssistant) 
 
 
 async def test_archive_skips_corrupt_records(hass: HomeAssistant) -> None:
-    """Ignore malformed identities and invalid GPS, preserving valid routes."""
+    """Ignore malformed identities/trips while preserving valid sibling trips."""
+    import json  # noqa: PLC0415
+
     archive = Archive(hass, "corrupt")
     key = archive_key("s", "am", STOP, None)
+    legacy_key = json.dumps(
+        [
+            "s",
+            "am",
+            STOP.stop_id,
+            STOP.latitude,
+            STOP.longitude,
+            "06:00:00",
+            "09:00:00",
+            None,
+        ]
+    )
     valid = encode_trip(trips()[0])
     bad = {**valid, "points": [["bad", 0, 0, 0]]}
+    bad_speed = {
+        **valid,
+        "points": [[*valid["points"][0][:3], "fast", None], *valid["points"][1:]],
+    }
     archive.store.async_load = AsyncMock(
-        return_value={"bad json": [], "[]": [], key: [bad]}
+        return_value={
+            "bad json": [],
+            "[]": [],
+            legacy_key: [bad, valid],
+        }
     )
     await archive.async_load()
-    assert archive.records == {}
+    # Valid trip survives alongside corrupt sibling and migrates legacy 8-field key
+    assert archive.records == {key: [trips()[0]]}
     with pytest.raises(ValueError, match="Invalid archived trip"):
         decode_trip(bad)
+    with pytest.raises(ValueError, match="Invalid archived speed"):
+        decode_trip(bad_speed)
     assert decode_trip(valid) == trips()[0]
     archive.loaded = False
+    archive.records.clear()
     archive.store.async_load = AsyncMock(return_value=["broken"])
     await archive.async_load()
     assert archive.records == {}
@@ -282,32 +318,21 @@ def test_recorder_training_uses_reported_arrivals(hass: HomeAssistant) -> None:
     dt_util.set_default_time_zone(UTC)
     history = History(hass, "labels")
 
-    def read(
-        _hass: HomeAssistant,
-        start: datetime,
-        _end: datetime,
-        entities: list[str],
-        **_kwargs: object,
-    ) -> dict:
+    def day_data(
+        _entity: str, start: datetime, *_args: object
+    ) -> tuple[list, list[State]]:
         arrival = start.replace(hour=7, minute=4)
-        return {
-            entities[0]: [
-                State(
-                    entities[0], "07:04:00", last_changed=arrival + timedelta(seconds=5)
-                )
-            ]
-        }
+        points = [replace(p, speed=4) for p in approach(start.replace(hour=7))]
+        states = [
+            State(
+                "sensor.arrival",
+                "07:04:00",
+                last_changed=arrival + timedelta(seconds=5),
+            )
+        ]
+        return points, states
 
-    def points(_entity: str, start: datetime, *_args: object) -> list:
-        return [replace(p, speed=4) for p in approach(start.replace(hour=7))]
-
-    with (
-        patch(
-            "homeassistant.components.recorder.history.get_significant_states",
-            side_effect=read,
-        ),
-        patch.object(history, "_day_points", side_effect=points),
-    ):
+    with patch.object(history, "_day_data", side_effect=day_data):
         learned = history._load(
             "device_tracker.bus", STOP, BASE, arrival_id="sensor.arrival"
         )
@@ -334,11 +359,7 @@ def test_uncertainty_and_diagnostics(hass: HomeAssistant) -> None:
     assert divergent.latest_arrival - divergent.earliest_arrival == timedelta(minutes=6)
     student = StudentData("Alice", "s")
     coordinator = HCBDataCoordinator(hass, MagicMock(data={}, entry_id="confidence"))
-    with patch(
-        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
-        return_value=point.timestamp,
-    ):
-        coordinator._set_eta_estimate(student, divergent)
+    coordinator.eta.set_estimate(student, divergent, now=point.timestamp)
     assert student.eta_status == "tracking"
     assert not student.eta_announcements_allowed
     sensor = HCBSensor(
@@ -353,17 +374,15 @@ def test_uncertainty_and_diagnostics(hass: HomeAssistant) -> None:
         estimate(history, replace(point, longitude=-81), before).reason
         == "insufficient_matches"
     )
-    with patch(
-        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
-        return_value=BASE,
-    ):
-        coordinator._set_eta_estimate(student, Estimate(BASE - timedelta(seconds=1)))
+    coordinator.eta.set_estimate(
+        student, Estimate(BASE - timedelta(seconds=1)), now=BASE
+    )
     assert student.eta_estimate.reason == "prediction_expired"
     student.latitude, student.longitude = 0, 0
     student.display_on_map = True
     student.latent = False
     assert (
-        coordinator._eta_position_reason(student, STOP, BASE, moving=True)
+        coordinator.eta.position_reason(student, STOP, BASE, moving=True)
         == "gps_invalid"
     )
 
@@ -454,16 +473,16 @@ async def test_completion_storage_failure_keeps_polling_and_retries(
     coordinator = HCBDataCoordinator(
         hass, MagicMock(data={}, options={}, entry_id="completion-retry")
     )
-    coordinator._eta_store.async_load = AsyncMock(side_effect=OSError("read failed"))
-    await coordinator._async_load_eta_completion()
+    coordinator.eta._store.async_load = AsyncMock(side_effect=OSError("read failed"))
+    await coordinator.eta.async_load_completion()
     assert "Unable to read bus ETA completion state" in caplog.text
-    coordinator._reset_eta_cycle(BASE)
-    coordinator._eta_arrived.add("completed-visit")
-    coordinator._eta_store.async_save = AsyncMock(
+    coordinator.eta.reset_cycle(BASE)
+    coordinator.eta._arrived.add("completed-visit")
+    coordinator.eta._store.async_save = AsyncMock(
         side_effect=[OSError("disk full"), None]
     )
-    await coordinator._async_save_eta_completion(BASE)
-    assert coordinator._eta_save_pending
+    await coordinator.eta.async_save_completion(BASE)
+    assert coordinator.eta._save_pending
     assert "will retry next update" in caplog.text
     student = StudentData("Alice", "s", bus_name="123", speed=15)
     coordinator.data = {student.student_id: student}
@@ -475,8 +494,8 @@ async def test_completion_storage_failure_keeps_polling_and_retries(
         patch.object(coordinator, "_student_is_moving", return_value=False),
     ):
         result = await coordinator._async_update_data()
-        assert not coordinator._eta_save_pending
-        coordinator._eta_store.async_save.assert_awaited_with(
+        assert not coordinator.eta._save_pending
+        coordinator.eta._store.async_save.assert_awaited_with(
             {
                 "day": BASE.date().isoformat(),
                 "visits": ["completed-visit"],
@@ -484,8 +503,27 @@ async def test_completion_storage_failure_keeps_polling_and_retries(
                 "suppressed": [],
             }
         )
-        coordinator._eta_store.async_save.reset_mock()
+        coordinator.eta._store.async_save.reset_mock()
         await coordinator._async_update_data()
-        coordinator._eta_store.async_save.assert_not_awaited()
+        coordinator.eta._store.async_save.assert_not_awaited()
     assert result["s"].bus_name == "123"
     assert result["s"].speed == 15
+
+    # Flushing when pending persists cleanly on unload
+    coordinator.eta._save_pending = True
+    coordinator.eta._store.async_save = AsyncMock()
+    await coordinator.eta.async_flush_completion()
+    coordinator.eta._store.async_save.assert_awaited_once()
+
+    # Disabled ETAManager safely no-ops load/save/flush without a Store
+    disabled = HCBDataCoordinator(
+        hass,
+        MagicMock(
+            data={},
+            options={"arrival_estimates": False},
+            entry_id="disabled-eta",
+        ),
+    )
+    await disabled.eta.async_load_completion()
+    await disabled.eta.async_save_completion(BASE)
+    await disabled.eta.async_flush_completion()
