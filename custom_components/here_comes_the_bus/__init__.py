@@ -5,7 +5,7 @@ For more details about this integration, please refer to
 https://github.com/pcartwright81/Home-Assistant-Here-Comes-The-Bus
 """
 
-from hcb_soap_client.hcb_soap_client import HcbSoapClient
+from hcb_soap_client import HcbSoapClient
 from homeassistant.const import (
     Platform,
 )

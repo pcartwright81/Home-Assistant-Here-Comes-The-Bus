@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
-from hcb_soap_client.hcb_soap_client import HcbSoapClient
+from hcb_soap_client import HcbApiError, HcbSoapClient
 from homeassistant import config_entries
 from homeassistant.auth.providers.homeassistant import InvalidAuth
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
@@ -70,6 +70,8 @@ class HCBConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 _ = await self.test_credentials(user_input)
             except InvalidAuth:
                 _errors["base"] = "invalid_auth"
+            except HcbApiError:
+                _errors["base"] = "cannot_connect"
             except Exception:  # noqa: BLE001
                 LOGGER.exception("Unexpected exception")
                 _errors["base"] = "unknown"

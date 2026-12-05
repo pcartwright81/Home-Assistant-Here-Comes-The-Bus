@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import datetime, time, timedelta
 from enum import StrEnum
 
-from hcb_soap_client.stop_response import StudentStop, VehicleLocation
+from hcb_soap_client import HcbApiError, StudentStop, VehicleLocation
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
@@ -150,7 +150,7 @@ class HCBDataCoordinator(DataUpdateCoordinator):
                         if not student_data.has_mid_stops:
                             continue
                     self._update_stops(student_data, stop_response.student_stops)
-        except ValueError as e:
+        except (HcbApiError, ValueError) as e:
             LOGGER.error(e)
         LOGGER.debug("Initialization Complete")
         for student in self.data.values():

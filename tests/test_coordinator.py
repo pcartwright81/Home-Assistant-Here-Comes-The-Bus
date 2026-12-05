@@ -971,6 +971,41 @@ async def test_async_config_entry_first_refresh_logs_value_error(
     assert "Stop lookup failed" in caplog.text
 
 
+async def test_async_config_entry_first_refresh_logs_hcb_api_error(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test first refresh logs HcbApiError raised while fetching stops."""
+    from hcb_soap_client import HcbApiError  # noqa: PLC0415
+
+    config_entry = MagicMock()
+    config_entry.data = {
+        CONF_SCHOOL_CODE: "test_school",
+        CONF_USERNAME: "test_user",
+        CONF_PASSWORD: "test_password",
+    }
+    config_entry.runtime_data = MagicMock(client=MagicMock())
+    coordinator = HCBDataCoordinator(hass, config_entry)
+
+    config_entry.runtime_data.client.get_school_id = AsyncMock(return_value="school_id")
+    config_entry.runtime_data.client.get_parent_info = AsyncMock(
+        return_value=MagicMock(
+            account_id="parent_id",
+            students=[MagicMock(first_name="Alice", student_id="student1")],
+            times=[MagicMock(id=TimeOfDay.AM)],
+        )
+    )
+    config_entry.runtime_data.client.get_stop_info = AsyncMock(
+        side_effect=HcbApiError("SOAP API returned a fault.")
+    )
+
+    with caplog.at_level(logging.ERROR):
+        await coordinator.async_config_entry_first_refresh()
+
+    assert coordinator._school_id == "school_id"
+    assert coordinator._parent_id == "parent_id"
+    assert "SOAP API returned a fault." in caplog.text
+
+
 async def test_async_config_entry_first_refresh_handles_no_mid_stops(
     hass: HomeAssistant,
 ) -> None:

@@ -11,7 +11,7 @@ from homeassistant.config_entries import ConfigEntry
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from hcb_soap_client.hcb_soap_client import HcbSoapClient
+    from hcb_soap_client import HcbSoapClient
     from homeassistant.loader import Integration
 
     from .coordinator import HCBDataCoordinator

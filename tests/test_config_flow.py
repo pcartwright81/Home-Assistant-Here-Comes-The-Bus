@@ -92,6 +92,26 @@ async def test_async_step_user_invalid_auth(hass: HomeAssistant) -> None:
         assert result["errors"] == {"base": "invalid_auth"}
 
 
+async def test_async_step_user_cannot_connect(hass: HomeAssistant) -> None:
+    """Test API/transport error during authentication."""
+    from hcb_soap_client import HcbApiError  # noqa: PLC0415
+
+    with patch(
+        "custom_components.here_comes_the_bus.config_flow.HCBConfigFlowHandler.test_credentials",
+        side_effect=HcbApiError("API request failed"),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_USER}
+        )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], user_input=MOCK_USER_INPUT
+        )
+        assert "type" in result
+        assert "errors" in result
+        assert result["type"] == data_entry_flow.FlowResultType.FORM
+        assert result["errors"] == {"base": "cannot_connect"}
+
+
 async def test_async_step_user_unknown_error(hass: HomeAssistant) -> None:
     """Test unknown error during authentication."""
     with patch(
