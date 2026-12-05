@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from hcb_soap_client.hcb_soap_client import HcbSoapClient
+from hcb_soap_client import HcbSoapClient
 from homeassistant.const import Platform
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er

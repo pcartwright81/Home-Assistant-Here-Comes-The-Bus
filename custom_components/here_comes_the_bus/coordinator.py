@@ -10,7 +10,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 import aiohttp
-from hcb_soap_client.hcb_soap_client import HcbApiError, HcbSoapClient
+from hcb_soap_client import HcbApiError, HcbSoapClient
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -29,7 +29,7 @@ from .eta import Stop, valid_coordinates
 from .eta_manager import ETAManager
 
 if TYPE_CHECKING:
-    from hcb_soap_client.stop_response import StudentStop, VehicleLocation
+    from hcb_soap_client import StudentStop, VehicleLocation
     from homeassistant.core import HomeAssistant
 
     from .eta_history import History
