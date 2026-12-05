@@ -14,7 +14,7 @@ type SetupComponent = Callable[
 
 
 @pytest.fixture(autouse=True)
-def mock_recorder() -> Generator[None, None, None]:
+def mock_recorder() -> Generator[None]:
     """
     Mock the recorder component to prevent initialization errors.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from datetime import datetime, timedelta
@@ -12,22 +13,35 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, LOGGER
-from .eta import MAX_POINTS, MIN_APPROACH_POINTS, Point, Stop, Trip, valid_coordinates
+from .eta import (
+    MAX_HEADING_DIFFERENCE,
+    MAX_POINTS,
+    MIN_APPROACH_POINTS,
+    Point,
+    Stop,
+    Trip,
+    angle_difference,
+    valid_coordinates,
+)
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 ARCHIVE_DAYS = 60
 ARCHIVE_TRIPS = 30
-IDENTITY_FIELDS = 8
+IDENTITY_FIELDS = 5
+LEGACY_IDENTITY_FIELDS = 8
 LEGACY_POINT_FIELDS = 4
 POINT_FIELDS = 5
 
 
 def archive_key(
-    student_id: str, period: str, stop: Stop, direction: float | None
+    student_id: str,
+    period: str,
+    stop: Stop,
+    _direction: float | None = None,
 ) -> str:
-    """Partition by student, service, destination, window, and direction."""
+    """Partition by student, service, and physical destination identity."""
     return json.dumps(
         [
             student_id,
@@ -35,11 +49,22 @@ def archive_key(
             stop.stop_id,
             stop.latitude,
             stop.longitude,
-            stop.start.isoformat(),
-            stop.end.isoformat(),
-            direction,
         ]
     )
+
+
+def _decode_speed(raw: object) -> float | None:
+    """Validate optional speed values before storing them on a Point."""
+    if raw is None:
+        return None
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, int | float)
+        or not math.isfinite(raw)
+    ):
+        msg = "Invalid archived speed"
+        raise ValueError(msg)
+    return float(raw)
 
 
 def encode_trip(trip: Trip) -> dict:
@@ -68,11 +93,12 @@ def decode_trip(value: dict) -> Trip:
             dt_util.parse_datetime(row[0]),
             float(row[1]),
             float(row[2]),
-            row[3],
+            _decode_speed(row[3]),
             row[4] if len(row) == POINT_FIELDS and isinstance(row[4], str) else None,
         )
         for row in value["points"]
     )
+    direction = value["direction"]
     if (
         arrival is None
         or arrival.tzinfo is None
@@ -86,11 +112,23 @@ def decode_trip(value: dict) -> Trip:
         or any(a.timestamp >= b.timestamp for a, b in pairwise(points))
         or points[-1].timestamp > arrival
         or value["source"] not in ("inferred_stop", "reported_arrival")
-        or (value["direction"] is not None and not math.isfinite(value["direction"]))
+        or (
+            direction is not None
+            and (
+                isinstance(direction, bool)
+                or not isinstance(direction, int | float)
+                or not math.isfinite(direction)
+            )
+        )
     ):
         msg = "Invalid archived trip"
         raise ValueError(msg)
-    return Trip(points, arrival, value["direction"], value["source"])
+    return Trip(
+        points,
+        arrival,
+        float(direction) if direction is not None else None,
+        value["source"],
+    )
 
 
 def trip_quality(trip: Trip) -> tuple[datetime, int, int]:
@@ -102,6 +140,20 @@ def trip_quality(trip: Trip) -> tuple[datetime, int, int]:
     )
 
 
+def _normalize_archive_key(raw_key: str) -> str | None:
+    """Accept current 5-field keys and migrate legacy 8-field keys cleanly."""
+    try:
+        identity = json.loads(raw_key)
+    except ValueError:
+        return None
+    if not isinstance(identity, list) or len(identity) not in (
+        IDENTITY_FIELDS,
+        LEGACY_IDENTITY_FIELDS,
+    ):
+        return None
+    return json.dumps(identity[:IDENTITY_FIELDS])
+
+
 class Archive:
     """Keep at most 30 trips per active destination for at most 60 days."""
 
@@ -110,29 +162,44 @@ class Archive:
         self.store = Store(hass, 1, f"{DOMAIN}.eta_trips.{entry_id}")
         self.records: dict[str, list[Trip]] = {}
         self.loaded = False
+        self._lock = asyncio.Lock()
 
     async def async_load(self) -> None:
         """Skip malformed routes without disabling the integration."""
+        async with self._lock:
+            await self._async_load_locked()
+
+    async def _async_load_locked(self) -> None:
+        """Load persisted records while holding the archive lock."""
         if self.loaded:
             return
         saved = await self.store.async_load() or {}
         if not isinstance(saved, dict):
             LOGGER.warning("Ignoring malformed bus ETA archive")
             saved = {}
-        for key, values in saved.items():
-            try:
-                identity = json.loads(key)
-                if not isinstance(identity, list) or len(identity) != IDENTITY_FIELDS:
-                    LOGGER.warning("Ignoring malformed bus ETA archive identity")
-                    continue
-                self.records[key] = [
-                    decode_trip(value) for value in values[:ARCHIVE_TRIPS]
-                ]
-            except (KeyError, TypeError, ValueError):
-                LOGGER.warning("Ignoring malformed bus ETA archive record")
+        for raw_key, values in saved.items():
+            key = _normalize_archive_key(raw_key)
+            if key is None or not isinstance(values, list):
+                LOGGER.warning("Ignoring malformed bus ETA archive identity")
+                continue
+            decoded: list[Trip] = []
+            for value in values[:ARCHIVE_TRIPS]:
+                try:
+                    decoded.append(decode_trip(value))
+                except KeyError, TypeError, ValueError:
+                    LOGGER.warning("Ignoring malformed bus ETA archive record")
+            if decoded:
+                self.records.setdefault(key, []).extend(decoded)
         self.loaded = True
 
-    def trips(self, key: str, now: datetime) -> list[Trip]:
+    def trips(
+        self,
+        key: str,
+        now: datetime,
+        *,
+        stop: Stop | None = None,
+        direction: float | None = None,
+    ) -> list[Trip]:
         """Never train on today's trip, future records, or expired examples."""
         return [
             t
@@ -140,53 +207,61 @@ class Archive:
             if now.date() - timedelta(days=ARCHIVE_DAYS)
             <= t.arrival.date()
             < now.date()
+            and (stop is None or stop.start <= t.arrival.time() <= stop.end)
+            and (
+                direction is None
+                or (
+                    t.direction is not None
+                    and angle_difference(t.direction, direction)
+                    <= MAX_HEADING_DIFFERENCE
+                )
+            )
         ]
 
     async def async_merge(self, key: str, trips: list[Trip], now: datetime) -> None:
         """Prefer reported endpoints and retain one example per service day."""
-        await self.async_load()
-        records = dict(self.records)
-        scope = json.loads(key)[:2]
-        for old in list(records):
-            if old != key and json.loads(old)[:2] == scope:
-                del records[old]
-        by_day = {}
-        for trip in [*records.get(key, []), *trips]:
-            day = trip.arrival.date()
-            if now.date() - timedelta(days=ARCHIVE_DAYS) <= day <= now.date():
-                previous = by_day.get(day)
-                if (
-                    previous is None
-                    or (
-                        trip.source == "reported_arrival"
-                        and previous.source != "reported_arrival"
-                    )
-                    or (
-                        trip.source == previous.source
-                        and trip.arrival == previous.arrival
-                        and trip_quality(trip) < trip_quality(previous)
-                    )
-                ):
-                    by_day[day] = trip
-        records[key] = sorted(by_day.values(), key=lambda t: t.arrival, reverse=True)[
-            :ARCHIVE_TRIPS
-        ]
-        records = {
-            k: [
-                t
-                for t in ts
-                if now.date() - timedelta(days=ARCHIVE_DAYS)
-                <= t.arrival.date()
-                <= now.date()
-            ]
-            for k, ts in records.items()
-        }
-        records = {k: ts for k, ts in records.items() if ts}
-        if records != self.records:
-            await self.store.async_save(
-                {
-                    key: [encode_trip(trip) for trip in trips]
-                    for key, trips in records.items()
-                }
-            )
-            self.records = records
+        async with self._lock:
+            await self._async_load_locked()
+            records = dict(self.records)
+            scope = json.loads(key)[:2]
+            if trips:
+                for old in list(records):
+                    if old != key and json.loads(old)[:2] == scope:
+                        del records[old]
+            by_day = {}
+            for trip in [*records.get(key, []), *trips]:
+                day = trip.arrival.date()
+                if now.date() - timedelta(days=ARCHIVE_DAYS) <= day <= now.date():
+                    previous = by_day.get(day)
+                    if (
+                        previous is None
+                        or (
+                            trip.source == "reported_arrival"
+                            and previous.source != "reported_arrival"
+                        )
+                        or (
+                            trip.source == previous.source
+                            and trip.arrival == previous.arrival
+                            and trip_quality(trip) < trip_quality(previous)
+                        )
+                    ):
+                        by_day[day] = trip
+            records[key] = sorted(
+                by_day.values(), key=lambda t: t.arrival, reverse=True
+            )[:ARCHIVE_TRIPS]
+            records = {
+                k: [
+                    t
+                    for t in ts
+                    if now.date() - timedelta(days=ARCHIVE_DAYS)
+                    <= t.arrival.date()
+                    <= now.date()
+                ]
+                for k, ts in records.items()
+            }
+            records = {k: ts for k, ts in records.items() if ts}
+            if records != self.records:
+                await self.store.async_save(
+                    {k: [encode_trip(trip) for trip in ts] for k, ts in records.items()}
+                )
+                self.records = records

@@ -1,22 +1,29 @@
 """Define a device tracker."""
 
-from collections.abc import Callable
+from __future__ import annotations
 
-from attr import dataclass
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
 from homeassistant.components.device_tracker import (
-    TrackerEntity,  # type: ignore i am pretty sure it is but ?
-    TrackerEntityDescription,  # type: ignore i am pretty sure it is but ?
+    TrackerEntity,
+    TrackerEntityDescription,
 )
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .coordinator import HCBDataCoordinator
-from .data import HCBConfigEntry, StudentData
 from .entity import HCBEntity
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from homeassistant.core import HomeAssistant
+    from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+    from .coordinator import HCBDataCoordinator
+    from .data import HCBConfigEntry, StudentData
 
 
 @dataclass(frozen=True, kw_only=True)
-class HCBTrackerEntityDescription(TrackerEntityDescription, frozen_or_thawed=True):
+class HCBTrackerEntityDescription(TrackerEntityDescription):
     """Describes a here comes the bus tracker."""
 
     latitude_fn: Callable[[StudentData], float | None]
@@ -24,15 +31,15 @@ class HCBTrackerEntityDescription(TrackerEntityDescription, frozen_or_thawed=Tru
     address_fn: Callable[[StudentData], str | None]
 
 
-DEVICE_TRACKERS = [
+DEVICE_TRACKERS = (
     HCBTrackerEntityDescription(
-        name="",
+        name=None,
         key="location",
         latitude_fn=lambda x: x.latitude,
         longitude_fn=lambda x: x.longitude,
         address_fn=lambda x: x.address,
     ),
-]
+)
 
 
 async def async_setup_entry(
@@ -93,10 +100,3 @@ class HCBTracker(HCBEntity, TrackerEntity):
             "eta_gps_valid": self.student.display_on_map is True
             and self.student.latent is False,
         }
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Handle updated self.student from the coordinator."""
-        if self.student.student_id in self.coordinator.data:
-            self.student = self.coordinator.data[self.student.student_id]
-            self.async_write_ha_state()

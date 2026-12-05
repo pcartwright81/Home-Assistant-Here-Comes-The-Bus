@@ -7,6 +7,7 @@ import re
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
+from functools import lru_cache
 from itertools import pairwise
 from statistics import median
 from typing import TYPE_CHECKING
@@ -47,6 +48,8 @@ DIRECTION_CONSENSUS = 0.75
 PATH_POINTS = 4
 AMBIGUITY_SECONDS = 90
 DEPARTURE_DISTANCE = 125
+_SEGMENT_LAT_MARGIN = 0.002  # ~222 m, strictly wider than RECOVERY_RADIUS (150 m)
+_STREET_RE = re.compile(r"^\d+[A-Za-z]*\s+([^,]+)")
 DIRECTION_DEGREES = {
     name: index * 45.0
     for index, name in enumerate(("N", "NE", "E", "SE", "S", "SW", "W", "NW"))
@@ -83,6 +86,18 @@ class Trip:
     arrival: datetime
     direction: float | None = None
     source: str = "inferred_stop"
+
+
+@dataclass(frozen=True, slots=True)
+class _Segment:
+    """Precomputed valid historical segment metadata."""
+
+    before: Point
+    after: Point
+    length: float
+    heading: float
+    min_lat: float
+    max_lat: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +155,7 @@ def bearing(first: Point, second: Point) -> float:
 
 def street_name(address: str | None) -> str | None:
     """Use a street label as supporting evidence, omitting house and city."""
-    match = re.match(r"^\d+\w*\s+([^,]+)", address or "")
+    match = _STREET_RE.match(address or "")
     return " ".join(match[1].casefold().split()) if match else None
 
 
@@ -171,7 +186,7 @@ def recorder_points(states: Iterable[State]) -> Iterable[Point]:
                 continue
             if not valid_coordinates(latitude, longitude):
                 continue
-        except (KeyError, TypeError, ValueError):
+        except KeyError, TypeError, ValueError:
             continue
         speed = attrs.get("eta_speed")
         point = Point(
@@ -385,11 +400,8 @@ def expected_direction(
     )
 
 
-def compatible_stop(
-    direction: float | None, trips: list[Trip], override: float | None = None
-) -> bool:
+def compatible_stop(direction: float | None, expected: float | None) -> bool:
     """Accept only the expected stop approach, not the opposite-side pass."""
-    expected = expected_direction(trips, override)
     return (
         direction is not None
         and expected is not None
@@ -399,12 +411,15 @@ def compatible_stop(
 
 def match_segment(point: Point, before: Point, after: Point) -> tuple[float, Point]:
     """Interpolate progress on a short historical segment without extrapolating."""
-    longitude_scale = math.cos(math.radians(point.latitude))
+    longitude_scale = math.cos(math.radians((before.latitude + after.latitude) / 2))
     dx = (after.longitude - before.longitude) * longitude_scale
     dy = after.latitude - before.latitude
+    denom = dx * dx + dy * dy
+    if denom == 0.0:
+        return distance(point, before), before
     px = (point.longitude - before.longitude) * longitude_scale
     py = point.latitude - before.latitude
-    fraction = max(0.0, min(1.0, (px * dx + py * dy) / (dx * dx + dy * dy)))
+    fraction = max(0.0, min(1.0, (px * dx + py * dy) / denom))
     projected = Point(
         before.timestamp + (after.timestamp - before.timestamp) * fraction,
         before.latitude + (after.latitude - before.latitude) * fraction,
@@ -413,10 +428,31 @@ def match_segment(point: Point, before: Point, after: Point) -> tuple[float, Poi
     return distance(point, projected), projected
 
 
+@lru_cache(maxsize=256)
+def _trip_segments(trip: Trip) -> tuple[_Segment, ...]:
+    """Precompute valid historical segment lengths, bearings, and latitude bounds."""
+    segments: list[_Segment] = []
+    for before, after in pairwise(trip.points):
+        length = distance(before, after)
+        if MIN_MOVEMENT <= length <= MAX_SEGMENT:
+            segments.append(
+                _Segment(
+                    before,
+                    after,
+                    length,
+                    bearing(before, after),
+                    min(before.latitude, after.latitude),
+                    max(before.latitude, after.latitude),
+                )
+            )
+    return tuple(segments)
+
+
 def match_path(
     trip: Trip, path: list[Point], *, recover: bool = False
 ) -> list[datetime]:
     """Match recent movement in temporal order, retaining ambiguous alternatives."""
+    segments = _trip_segments(trip)
     candidates: dict[datetime, tuple[int, Point]] = {}
     for index, point in enumerate(path):
         before_live, after_live = (
@@ -426,19 +462,22 @@ def match_path(
             return []
         direction = bearing(before_live, after_live)
         matches: dict[datetime, tuple[int, Point]] = {}
-        for before, after in pairwise(trip.points):
-            length = distance(before, after)
-            if not MIN_MOVEMENT <= length <= MAX_SEGMENT:
+        lat = point.latitude
+        for seg in segments:
+            if not (
+                seg.min_lat - _SEGMENT_LAT_MARGIN
+                <= lat
+                <= seg.max_lat + _SEGMENT_LAT_MARGIN
+            ):
                 continue
-            separation, projected = match_segment(point, before, after)
+            separation, projected = match_segment(point, seg.before, seg.after)
             heading_matches = (
-                angle_difference(bearing(before, after), direction)
-                <= MAX_HEADING_DIFFERENCE
+                angle_difference(seg.heading, direction) <= MAX_HEADING_DIFFERENCE
             )
             # An established route may tolerate one sampling discrepancy. A
             # direction discrepancy must still be spatially close to the route.
             radius = (
-                min(RECOVERY_RADIUS, max(MATCH_RADIUS, length / 4))
+                min(RECOVERY_RADIUS, max(MATCH_RADIUS, seg.length / 4))
                 if recover and heading_matches
                 else MATCH_RADIUS
             )
@@ -752,7 +791,7 @@ class Journey:
                 self.passage_start = point
         return (
             result,
-            stopped and compatible_stop(self.visit.direction, trips, override),
+            stopped and compatible_stop(self.visit.direction, direction),
             passed,
         )
 

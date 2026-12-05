@@ -1,15 +1,20 @@
 """Tests for config flow."""
 
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
+import pytest
 from homeassistant import config_entries, data_entry_flow
-from homeassistant.auth.providers.homeassistant import InvalidAuth
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.here_comes_the_bus import async_reload_entry
-from custom_components.here_comes_the_bus.config_flow import HCBConfigFlowHandler
+from custom_components.here_comes_the_bus.config_flow import (
+    CannotConnectError,
+    HCBConfigFlowHandler,
+    InvalidAuthError,
+)
 from custom_components.here_comes_the_bus.const import (
     CONF_ARRIVAL_ESTIMATES,
     CONF_DIRECTIONS,
@@ -22,6 +27,9 @@ from custom_components.here_comes_the_bus.const import (
 )
 from custom_components.here_comes_the_bus.data import StudentData
 
+if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
+
 # Mock data
 MOCK_USER_INPUT = {
     CONF_USERNAME: "test_username",
@@ -33,52 +41,46 @@ MOCK_USER_INPUT = {
 
 
 async def test_async_step_user_success(hass: HomeAssistant) -> None:
-    """Test successful user step."""
-    with patch(
-        "custom_components.here_comes_the_bus.config_flow.HcbSoapClient"
-    ) as mock_soap_client:
-        # Mock the client instance and its methods
-        mock_instance = AsyncMock()
-        mock_instance.get_school_id = AsyncMock(return_value="test_school_id")
-        mock_instance.get_parent_info = AsyncMock(
-            return_value=MagicMock(account_id="test_account_id")
+    """Test successful user step and duplicate unique_id prevention."""
+    with (
+        patch(
+            "custom_components.here_comes_the_bus.config_flow.HCBConfigFlowHandler.test_credentials",
+            return_value="test_account_id",
+        ),
+        patch(
+            "custom_components.here_comes_the_bus.async_setup_entry",
+            new=AsyncMock(return_value=True),
+        ),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_USER}
         )
-        mock_soap_client.return_value = mock_instance
+        assert result["type"] == data_entry_flow.FlowResultType.FORM
+        assert result["step_id"] == "user"
 
-        with (
-            patch(
-                "custom_components.here_comes_the_bus.config_flow.HCBConfigFlowHandler.test_credentials",
-                return_value=True,
-            ),
-            patch(
-                "custom_components.here_comes_the_bus.async_setup_entry",
-                new=AsyncMock(return_value=True),
-            ),
-        ):
-            result = await hass.config_entries.flow.async_init(
-                DOMAIN, context={"source": config_entries.SOURCE_USER}
-            )
-            assert "type" in result
-            assert "step_id" in result
-            assert result["type"] == data_entry_flow.FlowResultType.FORM
-            assert result["step_id"] == "user"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], user_input=MOCK_USER_INPUT
+        )
+        assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
+        assert result["title"] == "Here Comes The Bus"
+        assert result["data"] == MOCK_USER_INPUT
 
-            result = await hass.config_entries.flow.async_configure(
-                result["flow_id"], user_input=MOCK_USER_INPUT
-            )
-            assert "type" in result
-            assert "title" in result
-            assert "data" in result
-            assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
-            assert result["title"] == "Here Comes The Bus"
-            assert result["data"] == MOCK_USER_INPUT
+        # Attempting to add the same account a second time aborts
+        duplicate = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_USER}
+        )
+        duplicate = await hass.config_entries.flow.async_configure(
+            duplicate["flow_id"], user_input=MOCK_USER_INPUT
+        )
+        assert duplicate["type"] == data_entry_flow.FlowResultType.ABORT
+        assert duplicate["reason"] == "already_configured"
 
 
 async def test_async_step_user_invalid_auth(hass: HomeAssistant) -> None:
     """Test invalid authentication."""
     with patch(
         "custom_components.here_comes_the_bus.config_flow.HCBConfigFlowHandler.test_credentials",
-        side_effect=InvalidAuth,
+        side_effect=InvalidAuthError,
     ):
         result = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_USER}
@@ -86,19 +88,15 @@ async def test_async_step_user_invalid_auth(hass: HomeAssistant) -> None:
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], user_input=MOCK_USER_INPUT
         )
-        assert "type" in result
-        assert "errors" in result
         assert result["type"] == data_entry_flow.FlowResultType.FORM
         assert result["errors"] == {"base": "invalid_auth"}
 
 
 async def test_async_step_user_cannot_connect(hass: HomeAssistant) -> None:
-    """Test API/transport error during authentication."""
-    from hcb_soap_client import HcbApiError  # noqa: PLC0415
-
+    """Test connection error during authentication."""
     with patch(
         "custom_components.here_comes_the_bus.config_flow.HCBConfigFlowHandler.test_credentials",
-        side_effect=HcbApiError("API request failed"),
+        side_effect=CannotConnectError,
     ):
         result = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_USER}
@@ -106,8 +104,6 @@ async def test_async_step_user_cannot_connect(hass: HomeAssistant) -> None:
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], user_input=MOCK_USER_INPUT
         )
-        assert "type" in result
-        assert "errors" in result
         assert result["type"] == data_entry_flow.FlowResultType.FORM
         assert result["errors"] == {"base": "cannot_connect"}
 
@@ -116,7 +112,7 @@ async def test_async_step_user_unknown_error(hass: HomeAssistant) -> None:
     """Test unknown error during authentication."""
     with patch(
         "custom_components.here_comes_the_bus.config_flow.HCBConfigFlowHandler.test_credentials",
-        side_effect=Exception,
+        side_effect=RuntimeError("boom"),
     ):
         result = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_USER}
@@ -124,15 +120,14 @@ async def test_async_step_user_unknown_error(hass: HomeAssistant) -> None:
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], user_input=MOCK_USER_INPUT
         )
-        assert "type" in result
-        assert "errors" in result
         assert result["type"] == data_entry_flow.FlowResultType.FORM
         assert result["errors"] == {"base": "unknown"}
 
 
-async def test_credentials() -> None:
-    """Test the test_credentials method."""
+async def test_credentials(hass: HomeAssistant) -> None:
+    """Test the test_credentials method across valid, invalid, and network failures."""
     handler = HCBConfigFlowHandler()
+    handler.hass = hass
     user_input = {
         "school_code": "test_school",
         "username": "test_user",
@@ -146,15 +141,85 @@ async def test_credentials() -> None:
         mock_client.return_value.get_parent_info = AsyncMock(
             return_value=MagicMock(account_id="account_id")
         )
+        assert await handler.test_credentials(user_input) == "account_id"
 
-        result = await handler.test_credentials(user_input)
-        assert result is True
-
+        # Empty account_id must raise InvalidAuthError
         mock_client.return_value.get_parent_info = AsyncMock(
             return_value=MagicMock(account_id="")
         )
-        result = await handler.test_credentials(user_input)
-        assert result is False
+        with pytest.raises(InvalidAuthError):
+            await handler.test_credentials(user_input)
+
+        # Network error on get_parent_info raises CannotConnectError
+        mock_client.return_value.get_parent_info = AsyncMock(
+            side_effect=aiohttp.ClientError("network down")
+        )
+        with pytest.raises(CannotConnectError):
+            await handler.test_credentials(user_input)
+
+        # Empty school_id raises InvalidAuthError
+        mock_client.return_value.get_school_id = AsyncMock(return_value="")
+        with pytest.raises(InvalidAuthError):
+            await handler.test_credentials(user_input)
+
+        # Network error on get_school_id raises CannotConnectError
+        mock_client.return_value.get_school_id = AsyncMock(
+            side_effect=TimeoutError("timeout")
+        )
+        with pytest.raises(CannotConnectError):
+            await handler.test_credentials(user_input)
+
+    # Blank whitespace fields raise InvalidAuthError immediately
+    with pytest.raises(InvalidAuthError):
+        await handler.test_credentials(
+            {"school_code": "   ", "username": "u", "password": "p"}
+        )
+
+
+async def test_reauth_flow(hass: HomeAssistant) -> None:
+    """Test reauthentication handles errors and updates credentials on success."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=MOCK_USER_INPUT,
+        unique_id="test_school_code_account1",
+    )
+    entry.add_to_hass(hass)
+
+    result = await entry.start_reauth_flow(hass)
+    assert result["type"] == data_entry_flow.FlowResultType.FORM
+    assert result["step_id"] == "reauth_confirm"
+
+    for exc, expected_error in (
+        (CannotConnectError, "cannot_connect"),
+        (InvalidAuthError, "invalid_auth"),
+        (RuntimeError("boom"), "unknown"),
+    ):
+        with patch(
+            "custom_components.here_comes_the_bus.config_flow.HCBConfigFlowHandler.test_credentials",
+            side_effect=exc,
+        ):
+            failed = await hass.config_entries.flow.async_configure(
+                result["flow_id"],
+                user_input={CONF_USERNAME: "new_user", CONF_PASSWORD: "new_password"},
+            )
+            assert failed["type"] == data_entry_flow.FlowResultType.FORM
+            assert failed["errors"] == {"base": expected_error}
+
+    with (
+        patch(
+            "custom_components.here_comes_the_bus.config_flow.HCBConfigFlowHandler.test_credentials",
+            return_value="account1",
+        ),
+        patch.object(hass.config_entries, "async_reload", new=AsyncMock()),
+    ):
+        success = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            user_input={CONF_USERNAME: "new_user", CONF_PASSWORD: "new_password"},
+        )
+        assert success["type"] == data_entry_flow.FlowResultType.ABORT
+        assert success["reason"] == "reauth_successful"
+        assert entry.data[CONF_USERNAME] == "new_user"
+        assert entry.data[CONF_PASSWORD] == "new_password"
 
 
 async def test_inferred_stop_options(hass: HomeAssistant) -> None:
@@ -199,7 +264,12 @@ async def test_per_student_direction_options(hass: HomeAssistant) -> None:
     )
     entry.add_to_hass(hass)
     entry.runtime_data = MagicMock(
-        coordinator=MagicMock(data={"s": StudentData("Alice", "s")})
+        coordinator=MagicMock(
+            data={
+                "s": StudentData("Alice", "s"),
+                "m": StudentData("Ben", "m", has_mid_stops=True),
+            }
+        )
     )
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert result["data_schema"]({})["student_id"] == ""
@@ -221,6 +291,13 @@ async def test_per_student_direction_options(hass: HomeAssistant) -> None:
         "s": {"am": "E", "pm": "W"},
     }
     assert entry.options[CONF_INFER_STOP]
+
+    # Students with mid-day stops also get a midday direction option
+    mid_flow = await hass.config_entries.options.async_init(entry.entry_id)
+    mid_flow = await hass.config_entries.options.async_configure(
+        mid_flow["flow_id"], user_input={"student_id": "m"}
+    )
+    assert mid_flow["data_schema"]({}) == {"am": "auto", "mid": "auto", "pm": "auto"}
 
 
 async def test_arrival_estimates_toggle_reloads_and_preserves_options(

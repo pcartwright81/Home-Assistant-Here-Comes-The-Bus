@@ -1,9 +1,9 @@
 """Define sensors."""
 
-from collections.abc import Callable
+from __future__ import annotations
+
 from dataclasses import dataclass
-from datetime import datetime, time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
 from homeassistant.components.sensor.const import SensorDeviceClass
@@ -11,14 +11,20 @@ from homeassistant.const import (
     UnitOfSpeed,
     UnitOfTime,
 )
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import ETA_ENTITY_KEYS
-from .coordinator import HCBDataCoordinator
-from .data import HCBConfigEntry, StudentData
 from .entity import HCBEntity
 from .eta import MIN_TRIPS, Estimate
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from datetime import datetime, time
+
+    from homeassistant.core import HomeAssistant
+    from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+    from .coordinator import HCBDataCoordinator
+    from .data import HCBConfigEntry, StudentData
 
 ETA_DETAILS = {
     "recorder_disabled": (
@@ -37,6 +43,11 @@ ETA_DETAILS = {
     "projected": "Projecting from the last route match; announcements paused.",
     "passed": "Bus passed the stop's final approach; arrival is not confirmed.",
 }
+
+
+def _format_time(value: time | None) -> str | None:
+    """Format a time value as an ISO-8601 HH:MM:SS string for SensorEntity."""
+    return value.isoformat(timespec="seconds") if value is not None else None
 
 
 def estimated_arrival_details(student: StudentData) -> str:
@@ -73,7 +84,7 @@ def estimated_arrival_details(student: StudentData) -> str:
 class HCBSensorEntityDescription(SensorEntityDescription):
     """A class that describes sensor entities."""
 
-    value_fn: Callable[[StudentData], float | str | datetime | time | None]
+    value_fn: Callable[[StudentData], float | str | datetime | None]
 
 
 ENTITY_DESCRIPTIONS: tuple[HCBSensorEntityDescription, ...] = (
@@ -108,32 +119,32 @@ ENTITY_DESCRIPTIONS: tuple[HCBSensorEntityDescription, ...] = (
     HCBSensorEntityDescription(
         key="am_school_arrival_time",
         name="AM school arrival time",
-        value_fn=lambda x: x.am_school_arrival_time,
+        value_fn=lambda x: _format_time(x.am_school_arrival_time),
     ),
     HCBSensorEntityDescription(
         key="am_stop_arrival_time",
         name="AM stop arrival time",
-        value_fn=lambda x: x.am_stop_arrival_time,
+        value_fn=lambda x: _format_time(x.am_stop_arrival_time),
     ),
     HCBSensorEntityDescription(
         key="mid_school_arrival_time",
         name="mid school arrival time",
-        value_fn=lambda x: x.mid_school_arrival_time,
+        value_fn=lambda x: _format_time(x.mid_school_arrival_time),
     ),
     HCBSensorEntityDescription(
         key="mid_stop_arrival_time",
         name="mid stop arrival time",
-        value_fn=lambda x: x.mid_stop_arrival_time,
+        value_fn=lambda x: _format_time(x.mid_stop_arrival_time),
     ),
     HCBSensorEntityDescription(
         key="pm_school_arrival_time",
         name="PM school arrival time",
-        value_fn=lambda x: x.pm_school_arrival_time,
+        value_fn=lambda x: _format_time(x.pm_school_arrival_time),
     ),
     HCBSensorEntityDescription(
         key="pm_stop_arrival_time",
         name="PM stop arrival time",
-        value_fn=lambda x: x.pm_stop_arrival_time,
+        value_fn=lambda x: _format_time(x.pm_stop_arrival_time),
     ),
     HCBSensorEntityDescription(
         key="stop_eta",
@@ -219,10 +230,3 @@ class HCBSensor(HCBEntity, SensorEntity):
                 for name, stamp in timestamps.items()
             },
         }
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Handle updated data from the coordinator."""
-        if self.student.student_id in self.coordinator.data:
-            self.student = self.coordinator.data[self.student.student_id]
-            self.async_write_ha_state()

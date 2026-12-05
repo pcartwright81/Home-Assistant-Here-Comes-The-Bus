@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from datetime import timedelta
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from homeassistant.core import HomeAssistant, State
@@ -205,11 +205,7 @@ async def test_projected_estimate_is_labelled_and_silences_announcements(
     result = project_arrival(trips, journey.progress, points[3:5])
     coordinator = HCBDataCoordinator(hass, MagicMock(data={}, options={}))
     student = StudentData("Alice", "s")
-    with patch(
-        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
-        return_value=points[4].timestamp,
-    ):
-        coordinator._set_eta_estimate(student, result)
+    coordinator.eta.set_estimate(student, result, now=points[4].timestamp)
     assert student.eta_status == "projecting"
     assert student.stop_eta is not None
     assert student.eta_announcements_allowed is False

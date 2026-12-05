@@ -247,9 +247,9 @@ def test_history_load_filters_and_bounds(hass: HomeAssistant) -> None:
         side_effect=read,
     ) as query:
         assert len(history._load("device_tracker.renamed", STOP, BASE)) == 10
-        assert query.call_count == 120
+        assert query.call_count == 10
         assert all(
-            call.args[2] - call.args[1] <= timedelta(minutes=15, microseconds=1)
+            call.args[2] - call.args[1] == timedelta(hours=3)
             for call in query.call_args_list
         )
     with patch(
@@ -407,10 +407,10 @@ async def test_stop_inference_requires_evidence_and_survives_restart(
     assert student.eta_status == "done"
     restarted = HCBDataCoordinator(hass, entry)
     with patch(
-        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        "custom_components.here_comes_the_bus.eta_manager.dt_util.now",
         return_value=BASE,
     ):
-        await restarted._async_load_eta_completion()
+        await restarted.eta.async_load_completion()
     await update(restarted, replace(approach()[0], timestamp=BASE + timedelta(hours=1)))
     assert student.eta_status == "done"
     # PM is an independent service cycle, even when it uses the same location.
@@ -596,7 +596,8 @@ async def test_missing_recorder_pauses_only_estimates_and_recovers(
     coordinator.data = {student.student_id: student}
     details = next(item for item in ENTITY_DESCRIPTIONS if item.key == "eta_details")
     with patch.object(coordinator, "_student_is_moving", return_value=False):
-        await coordinator._async_update_data()
+        updated = await coordinator._async_update_data()
+    student = updated[student.student_id]
     assert student.bus_name == "123"
     assert student.speed == 15
     assert student.stop_eta is None
@@ -606,7 +607,7 @@ async def test_missing_recorder_pauses_only_estimates_and_recovers(
         "Arrival estimates are paused because Home Assistant Recorder is not enabled."
     )
     coordinator.eta_history.async_trips.assert_not_awaited()
-    assert coordinator._eta_journeys == {}
+    assert coordinator.eta._journeys == {}
 
     hass.config.components.add("recorder")
     for point in approach()[1:3]:
@@ -627,3 +628,14 @@ async def test_missing_recorder_pauses_only_estimates_and_recovers(
     assert student.stop_eta is None
     assert not student.eta_announcements_allowed
     assert student.eta_estimate.reason == "recorder_disabled"
+
+
+def test_match_segment_handles_coincident_points() -> None:
+    """Coincident segment endpoints must not raise ZeroDivisionError."""
+    from custom_components.here_comes_the_bus.eta import match_segment  # noqa: PLC0415
+
+    point = Point(BASE, 35.0, -80.0)
+    other = Point(BASE + timedelta(seconds=10), 35.001, -80.0)
+    sep, projected = match_segment(other, point, point)
+    assert sep > 0
+    assert projected == point
