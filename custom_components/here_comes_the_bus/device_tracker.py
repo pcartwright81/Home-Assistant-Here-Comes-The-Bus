@@ -28,7 +28,6 @@ class HCBTrackerEntityDescription(TrackerEntityDescription):
 
     latitude_fn: Callable[[StudentData], float | None]
     longitude_fn: Callable[[StudentData], float | None]
-    address_fn: Callable[[StudentData], str | None]
 
 
 DEVICE_TRACKERS = (
@@ -37,7 +36,6 @@ DEVICE_TRACKERS = (
         key="location",
         latitude_fn=lambda x: x.latitude,
         longitude_fn=lambda x: x.longitude,
-        address_fn=lambda x: x.address,
     ),
 )
 
@@ -68,11 +66,6 @@ class HCBTracker(HCBEntity, TrackerEntity):
     ) -> None:
         """Pass coordinator to CoordinatorEntity."""
         super().__init__(coordinator, student, description)
-
-    @property
-    def location_name(self) -> str | None:
-        """Return a location name for the current location of the device."""
-        return self.entity_description.address_fn(self.student)
 
     @property
     def latitude(self) -> float | None:

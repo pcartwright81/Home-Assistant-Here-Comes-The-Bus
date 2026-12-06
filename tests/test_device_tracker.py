@@ -51,7 +51,10 @@ async def test_device_tracker_properties() -> None:
     description = DEVICE_TRACKERS[0]
     tracker = HCBTracker(coordinator, student, description)
 
-    assert tracker.location_name == student.address
+    # location_name override was removed (deprecated on TrackerEntity,
+    # unsupported from HA 2027.7); the address is reported by the
+    # dedicated address sensor instead.
+    assert "location_name" not in HCBTracker.__dict__
     assert tracker.latitude == student.latitude
     assert tracker.longitude == student.longitude
     assert tracker.location_accuracy == 100  # noqa: PLR2004
