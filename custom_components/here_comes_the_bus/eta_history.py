@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import math
 from bisect import bisect_right
 from calendar import SATURDAY
 from contextlib import suppress
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING
 
 from homeassistant.core import State
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from .const import BUS, DOMAIN, LOGGER
 from .eta import (
+    MAX_AGE,
     MAX_GAP,
     Point,
     Stop,
@@ -34,6 +37,10 @@ if TYPE_CHECKING:
 HISTORY_DAYS = 14
 MAX_TRIPS = 10
 
+type HistoryKey = tuple[
+    str, str, Stop, str | None, float | None, str | None, str | None
+]
+
 
 class History:
     """Cache reconstructed routes until the next local day or stop change."""
@@ -42,9 +49,9 @@ class History:
         """Initialize a per-entry cache."""
         self.hass = hass
         self.entry_id = entry_id
-        self.cache: dict[tuple, list[Trip]] = {}
-        self.day = None
-        self.retry_after: dict[tuple, datetime] = {}
+        self.cache: dict[HistoryKey, list[Trip]] = {}
+        self.day: date | None = None
+        self.retry_after: dict[HistoryKey, datetime] = {}
         self.archive = Archive(hass, entry_id)
 
     async def async_trips(
@@ -66,7 +73,7 @@ class History:
         saved_key = archive_key(student.student_id, period, stop)
         try:
             await self.archive.async_load()
-        except OSError:
+        except OSError, HomeAssistantError:
             LOGGER.warning("Unable to read bus ETA archive", exc_info=True)
         archived = self.archive.trips(saved_key, now, stop=stop, direction=direction)
         if "recorder" not in self.hass.config.components:
@@ -78,10 +85,19 @@ class History:
         log_id = self._entity_id("sensor", student, "log_time")
         speed_id = self._entity_id("sensor", student, "speed")
         arrival_id = self._entity_id("sensor", student, f"{period}_stop_arrival_time")
-        key = (entity_id, period, stop, log_id, direction, speed_id, arrival_id)
+        key: HistoryKey = (
+            entity_id,
+            period,
+            stop,
+            log_id,
+            direction,
+            speed_id,
+            arrival_id,
+        )
         if now < self.retry_after.get(key, now):
             return archived
         if key not in self.cache:
+            known_days = {trip.arrival.date() for trip in archived}
             try:
                 learned = await get_instance(self.hass).async_add_executor_job(
                     self._load,
@@ -92,12 +108,13 @@ class History:
                     direction,
                     speed_id,
                     arrival_id,
+                    known_days,
                 )
                 await self.archive.async_merge(saved_key, learned, now)
                 self.cache[key] = self.archive.trips(
                     saved_key, now, stop=stop, direction=direction
                 )
-            except SQLAlchemyError, OSError:
+            except SQLAlchemyError, OSError, HomeAssistantError:
                 self.retry_after[key] = now + timedelta(minutes=15)
                 LOGGER.warning(
                     "Unable to refresh bus ETA history; using available archived trips",
@@ -139,7 +156,7 @@ class History:
             await self.archive.async_merge(
                 archive_key(student.student_id, period, stop, direction), [trip], now
             )
-        except OSError:
+        except OSError, HomeAssistantError:
             LOGGER.warning("Unable to save bus ETA trip", exc_info=True)
 
     def _load(  # noqa: PLR0913, PLR0917
@@ -151,13 +168,15 @@ class History:
         direction: float | None = None,
         speed_id: str | None = None,
         arrival_id: str | None = None,
+        known_days: set[date] | None = None,
     ) -> list[Trip]:
-        """Load each completed weekday window in a single Recorder query."""
+        """Load each missing completed weekday window from Recorder."""
         local_tz = dt_util.get_default_time_zone()
-        trips = []
+        skip_days = known_days or set()
+        trips: list[Trip] = []
         for offset in range(1, HISTORY_DAYS + 1):
             day = now.date() - timedelta(days=offset)
-            if day.weekday() >= SATURDAY:
+            if day.weekday() >= SATURDAY or day in skip_days:
                 continue
             local_start = datetime.combine(day, stop.start, local_tz)
             start = dt_util.as_utc(local_start)
@@ -208,10 +227,13 @@ class History:
         locations = states.get(entity_id, [])
         speeds = states.get(speed_id, []) if speed_id else []
         logs = states.get(log_id, []) if log_id else []
+        has_modern_attrs = any(
+            "eta_log_time" in state.attributes for state in locations
+        )
         source = (
-            align_legacy_fixes(locations, logs, speeds)
-            if log_id and logs
-            else locations
+            locations
+            if has_modern_attrs or not (log_id and logs)
+            else align_legacy_fixes(locations, logs, speeds)
         )
         points = list(recorder_points(source))
         arrival_states = states.get(arrival_id, []) if arrival_id else []
@@ -250,13 +272,17 @@ def align_legacy_fixes(
         if index < 0:
             continue
         location = locations[index]
+        if log.last_updated - location.last_updated > MAX_AGE:
+            continue
         attributes = {**location.attributes, "eta_log_time": log.state}
         speed_index = (
             bisect_right(speed_times, log.last_updated + timedelta(seconds=1)) - 1
         )
         if speed_index >= 0 and attributes.get("eta_speed") is None:
             with suppress(ValueError):
-                attributes["eta_speed"] = float(speeds[speed_index].state)
+                parsed_speed = float(speeds[speed_index].state)
+                if math.isfinite(parsed_speed):
+                    attributes["eta_speed"] = parsed_speed
         yield State(
             location.entity_id,
             location.state,

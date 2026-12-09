@@ -7,7 +7,6 @@ import re
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
-from functools import lru_cache
 from itertools import pairwise
 from statistics import median
 from typing import TYPE_CHECKING
@@ -27,6 +26,7 @@ PROGRESS_SLACK = timedelta(seconds=30)
 PROGRESS_BACKTRACK = timedelta(seconds=15)
 MAX_SEGMENT = 750
 MAX_AGE = timedelta(minutes=2)
+MAX_CLOCK_SKEW = timedelta(seconds=30)
 PROJECTION_LIMIT = timedelta(minutes=1)
 MPH_TO_MPS = 0.44704
 MAX_PROJECTION_SPEED = 85
@@ -86,6 +86,9 @@ class Trip:
     arrival: datetime
     direction: float | None = None
     source: str = "inferred_stop"
+    _segments: tuple[_Segment, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +162,14 @@ def street_name(address: str | None) -> str | None:
     return " ".join(match[1].casefold().split()) if match else None
 
 
+def _valid_speed(value: object) -> float | None:
+    """Return a finite numeric speed, rejecting booleans and non-finite values."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    speed = float(value)
+    return speed if math.isfinite(speed) else None
+
+
 def recorder_points(states: Iterable[State]) -> Iterable[Point]:
     """Decode full tracker states; legacy states use their recorder timestamp."""
     previous = None
@@ -179,21 +190,18 @@ def recorder_points(states: Iterable[State]) -> Iterable[Point]:
             if (
                 stamp is None
                 or stamp.tzinfo is None
-                or not 0
-                <= (state.last_updated - stamp).total_seconds()
-                <= MAX_AGE.total_seconds()
+                or not -MAX_CLOCK_SKEW <= state.last_updated - stamp <= MAX_AGE
             ):
                 continue
             if not valid_coordinates(latitude, longitude):
                 continue
         except KeyError, TypeError, ValueError:
             continue
-        speed = attrs.get("eta_speed")
         point = Point(
             dt_util.as_local(stamp),
             latitude,
             longitude,
-            float(speed) if isinstance(speed, int | float) else None,
+            _valid_speed(attrs.get("eta_speed")),
             street_name(state.state),
         )
         if previous is not None and point.timestamp <= previous:
@@ -303,18 +311,26 @@ def completed_trip(
         ):
             in_visit = True
             if (
-                direction is None
-                or angle_difference(visit.direction, direction)
-                <= MAX_HEADING_DIFFERENCE
-            ):
-                if selected is not None:
-                    # Multiple plausible stops on one day cannot label each other.
-                    return None
-                selected = Trip(
-                    tuple(p for p in approach if p.timestamp <= visit.anchor.timestamp),
-                    visit.anchor.timestamp,
-                    visit.direction,
+                visit.anchor is not None
+                and visit.direction is not None
+                and (
+                    direction is None
+                    or angle_difference(visit.direction, direction)
+                    <= MAX_HEADING_DIFFERENCE
                 )
+            ):
+                trip_points = tuple(
+                    p for p in approach if p.timestamp <= visit.anchor.timestamp
+                )
+                if len(trip_points) >= MIN_APPROACH_POINTS:
+                    if selected is not None:
+                        # Multiple plausible stops on one day cannot label each other.
+                        return None
+                    selected = Trip(
+                        trip_points,
+                        visit.anchor.timestamp,
+                        visit.direction,
+                    )
         if distance(point, stop) > ARRIVAL_RADIUS:
             in_visit = False
         approach.append(point)
@@ -428,9 +444,10 @@ def match_segment(point: Point, before: Point, after: Point) -> tuple[float, Poi
     return distance(point, projected), projected
 
 
-@lru_cache(maxsize=256)
 def _trip_segments(trip: Trip) -> tuple[_Segment, ...]:
     """Precompute valid historical segment lengths, bearings, and latitude bounds."""
+    if trip._segments is not None:  # noqa: SLF001
+        return trip._segments  # noqa: SLF001
     segments: list[_Segment] = []
     for before, after in pairwise(trip.points):
         length = distance(before, after)
@@ -445,13 +462,17 @@ def _trip_segments(trip: Trip) -> tuple[_Segment, ...]:
                     max(before.latitude, after.latitude),
                 )
             )
-    return tuple(segments)
+    computed = tuple(segments)
+    object.__setattr__(trip, "_segments", computed)
+    return computed
 
 
 def match_path(
     trip: Trip, path: list[Point], *, recover: bool = False
 ) -> list[datetime]:
     """Match recent movement in temporal order, retaining ambiguous alternatives."""
+    if len(path) < MIN_APPROACH_POINTS:
+        return []
     segments = _trip_segments(trip)
     candidates: dict[datetime, tuple[int, Point]] = {}
     for index, point in enumerate(path):
@@ -512,10 +533,12 @@ def match_path(
                 if index
                 else (0 if heading_matches else 2)
             )
-            if prior + loose <= int(recover):
+            total_cost = prior + loose
+            if total_cost <= int(recover):
                 stamp = projected.timestamp
-                cost = min(matches.get(stamp, (2, projected))[0], prior + loose)
-                matches[stamp] = (cost, projected)
+                existing = matches.get(stamp)
+                if existing is None or total_cost < existing[0]:
+                    matches[stamp] = (total_cost, projected)
         candidates = matches
         if not candidates:
             break
@@ -640,6 +663,8 @@ def route_position(trip: Trip, stamp: datetime, meters: float) -> Point | None:
         length = distance(start, after)
         if length > MAX_SEGMENT or after.timestamp - before.timestamp > MAX_GAP:
             return None
+        if meters == 0:
+            return start
         if meters <= length and length > 0:
             fraction = meters / length
             return Point(
@@ -667,7 +692,8 @@ def project_trip(
         return None
     path = [anchor.point, *(p for p in samples if p.timestamp > anchor.timestamp)]
     if any(
-        not isinstance(p.speed, int | float)
+        isinstance(p.speed, bool)
+        or not isinstance(p.speed, int | float)
         or not math.isfinite(p.speed)
         or not 0 <= p.speed <= MAX_PROJECTION_SPEED
         for p in path

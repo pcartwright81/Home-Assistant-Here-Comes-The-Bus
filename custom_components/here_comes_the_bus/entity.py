@@ -44,7 +44,7 @@ class HCBEntity(CoordinatorEntity[HCBDataCoordinator]):
     def student(self) -> StudentData:
         """Return the latest student snapshot from the coordinator."""
         if self.coordinator.data and self._student_id in self.coordinator.data:
-            self._student = self.coordinator.data[self._student_id]
+            return self.coordinator.data[self._student_id]
         return self._student
 
     @property
@@ -71,4 +71,4 @@ class HCBEntity(CoordinatorEntity[HCBDataCoordinator]):
         """Handle updated data from the coordinator."""
         if self.coordinator.data and self._student_id in self.coordinator.data:
             self._student = self.coordinator.data[self._student_id]
-            self.async_write_ha_state()
+        self.async_write_ha_state()

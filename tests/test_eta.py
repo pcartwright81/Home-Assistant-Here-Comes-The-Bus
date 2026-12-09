@@ -22,7 +22,7 @@ from custom_components.here_comes_the_bus.coordinator import (
     HCBDataCoordinator,
     TimeOfDay,
 )
-from custom_components.here_comes_the_bus.data import StudentData
+from custom_components.here_comes_the_bus.data import StudentData, VehicleTelemetry
 from custom_components.here_comes_the_bus.device_tracker import (
     DEVICE_TRACKERS,
     HCBTracker,
@@ -35,6 +35,7 @@ from custom_components.here_comes_the_bus.eta import (
     Trip,
     completed_trip,
     estimate,
+    match_path,
     recorder_points,
     valid_coordinates,
 )
@@ -271,15 +272,20 @@ async def test_coordinator_lifecycle(hass: HomeAssistant) -> None:
         ),
     )
     coordinator.eta_history.async_trips = AsyncMock(return_value=trips())
+    points = approach()
     student = StudentData(
-        "Alice", "s", eta_stops={"am": STOP}, display_on_map=True, latent=False
+        "Alice",
+        "s",
+        eta_stops={"am": STOP},
+        telemetry=VehicleTelemetry(display_on_map=True, latent=False),
     )
 
     async def update(point: Point, now: datetime | None = None) -> None:
-        student.latitude, student.longitude, student.log_time = (
-            point.latitude,
-            point.longitude,
-            point.timestamp,
+        student.telemetry = replace(
+            student.telemetry,
+            latitude=point.latitude,
+            longitude=point.longitude,
+            log_time=point.timestamp,
         )
         with patch(
             "custom_components.here_comes_the_bus.coordinator.dt_util.now",
@@ -287,7 +293,6 @@ async def test_coordinator_lifecycle(hass: HomeAssistant) -> None:
         ):
             await coordinator._async_update_eta(student)
 
-    points = approach()
     await update(points[1])
     assert student.stop_eta is None
     await update(points[2])
@@ -317,10 +322,10 @@ async def test_coordinator_lifecycle(hass: HomeAssistant) -> None:
     assert student.eta_status == "done"
     await update(replace(points[1], timestamp=BASE + timedelta(days=1)))
     assert student.stop_eta is None
-    student.display_on_map = False
+    student.telemetry = replace(student.telemetry, display_on_map=False)
     await update(points[1])
     assert student.stop_eta is None
-    student.display_on_map = True
+    student.telemetry = replace(student.telemetry, display_on_map=True)
     await update(points[1], points[1].timestamp + timedelta(minutes=10))
     assert student.stop_eta is None
 
@@ -359,9 +364,9 @@ def test_destination_and_entity_attributes(hass: HomeAssistant) -> None:
     assert ordinary.extra_state_attributes is None
     tracker = HCBTracker(coordinator, student, DEVICE_TRACKERS[0])
     assert tracker.extra_state_attributes["eta_log_time"] is None
-    student.log_time = BASE
-    student.display_on_map = True
-    student.latent = False
+    student.telemetry = VehicleTelemetry(
+        log_time=BASE, display_on_map=True, latent=False
+    )
     assert tracker.extra_state_attributes == {
         "eta_log_time": BASE.isoformat(),
         "eta_gps_valid": True,
@@ -380,14 +385,18 @@ async def test_stop_inference_requires_evidence_and_survives_restart(
     coordinator = HCBDataCoordinator(hass, entry)
     coordinator.eta_history.async_trips = AsyncMock(return_value=trips())
     student = StudentData(
-        "Alice", "s", eta_stops={"am": STOP}, display_on_map=True, latent=False, speed=0
+        "Alice",
+        "s",
+        eta_stops={"am": STOP},
+        telemetry=VehicleTelemetry(display_on_map=True, latent=False, speed=0),
     )
 
     async def update(instance: HCBDataCoordinator, point: Point) -> None:
-        student.latitude, student.longitude, student.log_time = (
-            point.latitude,
-            point.longitude,
-            point.timestamp,
+        student.telemetry = replace(
+            student.telemetry,
+            latitude=point.latitude,
+            longitude=point.longitude,
+            log_time=point.timestamp,
         )
         with patch(
             "custom_components.here_comes_the_bus.coordinator.dt_util.now",
@@ -453,13 +462,15 @@ async def test_stop_inference_rejects_unsupported_visits(
         "Alice",
         "s",
         eta_stops={"am": STOP},
-        display_on_map=True,
-        latent=False,
-        speed=speed,
+        telemetry=VehicleTelemetry(display_on_map=True, latent=False, speed=speed),
     )
     for point in approach():
-        student.latitude = point.latitude if direction else 70 - point.latitude
-        student.longitude, student.log_time = point.longitude, point.timestamp
+        student.telemetry = replace(
+            student.telemetry,
+            latitude=point.latitude if direction else 70 - point.latitude,
+            longitude=point.longitude,
+            log_time=point.timestamp,
+        )
         with patch(
             "custom_components.here_comes_the_bus.coordinator.dt_util.now",
             return_value=point.timestamp,
@@ -585,10 +596,12 @@ async def test_missing_recorder_pauses_only_estimates_and_recovers(
         "Alice",
         "s",
         eta_stops={"am": STOP},
-        display_on_map=True,
-        latent=False,
-        bus_name="123",
-        speed=15,
+        telemetry=VehicleTelemetry(
+            display_on_map=True,
+            latent=False,
+            bus_name="123",
+            speed=15,
+        ),
         stop_eta=5,
         eta_announcements_allowed=True,
         stop_visit_inferred=True,
@@ -598,8 +611,8 @@ async def test_missing_recorder_pauses_only_estimates_and_recovers(
     with patch.object(coordinator, "_student_is_moving", return_value=False):
         updated = await coordinator._async_update_data()
     student = updated[student.student_id]
-    assert student.bus_name == "123"
-    assert student.speed == 15
+    assert student.telemetry.bus_name == "123"
+    assert student.telemetry.speed == 15
     assert student.stop_eta is None
     assert student.stop_visit_inferred is None
     assert not student.eta_announcements_allowed
@@ -611,9 +624,12 @@ async def test_missing_recorder_pauses_only_estimates_and_recovers(
 
     hass.config.components.add("recorder")
     for point in approach()[1:3]:
-        student.latitude = point.latitude
-        student.longitude = point.longitude
-        student.log_time = point.timestamp
+        student.telemetry = replace(
+            student.telemetry,
+            latitude=point.latitude,
+            longitude=point.longitude,
+            log_time=point.timestamp,
+        )
         with patch(
             "custom_components.here_comes_the_bus.coordinator.dt_util.now",
             return_value=point.timestamp,
@@ -630,12 +646,26 @@ async def test_missing_recorder_pauses_only_estimates_and_recovers(
     assert student.eta_estimate.reason == "recorder_disabled"
 
 
-def test_match_segment_handles_coincident_points() -> None:
-    """Coincident segment endpoints must not raise ZeroDivisionError."""
+def test_match_segment_and_edge_cases() -> None:
+    """Coincident endpoints, short paths, bool/NaN speeds, and skew behave safely."""
     from custom_components.here_comes_the_bus.eta import match_segment  # noqa: PLC0415
 
     point = Point(BASE, 35.0, -80.0)
-    other = Point(BASE + timedelta(seconds=10), 35.001, -80.0)
+    other = Point(BASE + timedelta(seconds=20), 35.001, -80.0)
     sep, projected = match_segment(other, point, point)
     assert sep > 0
     assert projected == point
+    assert match_path(trips()[0], [point]) == []
+    # Recorder points reject bool/NaN speed and allow small forward clock skew
+    skewed_stamp = (BASE + timedelta(seconds=10)).isoformat()
+    decoded = list(
+        recorder_points(
+            [
+                state(point, eta_speed=True, eta_log_time=skewed_stamp),
+                state(other, eta_speed=float("nan")),
+            ]
+        )
+    )
+    assert len(decoded) == 2
+    assert decoded[0].speed is None
+    assert decoded[1].speed is None

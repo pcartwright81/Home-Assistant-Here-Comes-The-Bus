@@ -1,12 +1,13 @@
 """Test the device tracker module."""
 
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 from custom_components.here_comes_the_bus.data import (
-    StudentData,  # pylint: disable=import-outside-toplevel
+    StudentData,
+    VehicleTelemetry,
 )
-from custom_components.here_comes_the_bus.device_tracker import (  # pylint: disable=import-outside-toplevel
+from custom_components.here_comes_the_bus.device_tracker import (
     DEVICE_TRACKERS,
     HCBTracker,
     async_setup_entry,
@@ -25,7 +26,7 @@ async def test_device_tracker_setup_entry(hass: HomeAssistant) -> None:
         "student2": StudentData(first_name="Bob", student_id="student2"),
     }
     entry.runtime_data = MagicMock(coordinator=coordinator)
-    async_add_entities = AsyncMock()
+    async_add_entities = MagicMock()
 
     await async_setup_entry(hass, entry, async_add_entities)
 
@@ -43,9 +44,11 @@ async def test_device_tracker_properties() -> None:
     student = StudentData(
         first_name="Alice",
         student_id="student1",
-        latitude=37.7749,
-        longitude=-122.4194,
-        address="123 Main St",
+        telemetry=VehicleTelemetry(
+            latitude=37.7749,
+            longitude=-122.4194,
+            address="123 Main St",
+        ),
     )
 
     description = DEVICE_TRACKERS[0]
@@ -55,15 +58,15 @@ async def test_device_tracker_properties() -> None:
     # unsupported from HA 2027.7); the address is reported by the
     # dedicated address sensor instead.
     assert "location_name" not in HCBTracker.__dict__
-    assert tracker.latitude == student.latitude
-    assert tracker.longitude == student.longitude
+    assert tracker.latitude == student.telemetry.latitude
+    assert tracker.longitude == student.telemetry.longitude
     assert tracker.location_accuracy == 100  # noqa: PLR2004
 
     # Test with empty coordinator data
     coordinator.data = {}
     with patch.object(tracker, "async_write_ha_state") as mock_write_state:
         tracker._handle_coordinator_update()
-        mock_write_state.assert_not_called()
+        mock_write_state.assert_called_once()
 
     # Test with coordinator data containing the student
     coordinator.data = {student.student_id: student}
@@ -77,4 +80,4 @@ async def test_device_tracker_properties() -> None:
     }
     with patch.object(tracker, "async_write_ha_state") as mock_write_state:
         tracker._handle_coordinator_update()
-        mock_write_state.assert_not_called()
+        mock_write_state.assert_called_once()

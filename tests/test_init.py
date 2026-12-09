@@ -13,6 +13,7 @@ from custom_components.here_comes_the_bus import (
     CONFIG_ENTRY_VERSION,
     async_migrate_entry,
     async_reload_entry,
+    async_remove_entry,
     async_setup_entry,
     async_unload_entry,
 )
@@ -199,3 +200,49 @@ async def test_async_migrate_entry_v1_to_v2(hass: HomeAssistant) -> None:
 
     # Already-migrated entry returns True immediately
     assert await async_migrate_entry(hass, entry) is True
+
+
+async def test_async_migrate_entry_skips_colliding_unique_id(
+    hass: HomeAssistant,
+) -> None:
+    """Skip renaming when the target v2 unique_id is already registered."""
+    entry = MockConfigEntry(domain=DOMAIN, entry_id="migrate-collision", version=1)
+    entry.add_to_hass(hass)
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+
+    device = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "student1")},
+        name="Alice Bus",
+    )
+    legacy = ent_reg.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        "alice_bus_speed",
+        config_entry=entry,
+        device_id=device.id,
+    )
+    existing_v2 = ent_reg.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        "student1_speed",
+        config_entry=entry,
+        device_id=device.id,
+    )
+
+    assert await async_migrate_entry(hass, entry) is True
+    assert entry.version == CONFIG_ENTRY_VERSION
+    assert ent_reg.async_get(legacy.entity_id).unique_id == "alice_bus_speed"
+    assert ent_reg.async_get(existing_v2.entity_id).unique_id == "student1_speed"
+
+
+async def test_async_remove_entry_cleans_storage(hass: HomeAssistant) -> None:
+    """Removing a config entry deletes both ETA storage files."""
+    entry = MockConfigEntry(domain=DOMAIN, entry_id="remove-me")
+    with patch("custom_components.here_comes_the_bus.Store") as mock_store:
+        mock_store.return_value.async_remove = AsyncMock()
+        await async_remove_entry(hass, entry)
+    expected_store_count = 2
+    assert mock_store.call_count == expected_store_count
+    assert mock_store.return_value.async_remove.await_count == expected_store_count

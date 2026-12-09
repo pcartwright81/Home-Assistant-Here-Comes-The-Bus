@@ -6,7 +6,7 @@ from homeassistant.helpers.device_registry import DeviceEntryType
 from homeassistant.helpers.entity import EntityDescription
 
 from custom_components.here_comes_the_bus.const import BUS, DOMAIN, HERE_COMES_THE_BUS
-from custom_components.here_comes_the_bus.data import StudentData
+from custom_components.here_comes_the_bus.data import StudentData, VehicleTelemetry
 from custom_components.here_comes_the_bus.entity import HCBEntity
 
 
@@ -31,7 +31,11 @@ async def test_hcb_entity_properties() -> None:
         "name": f"{student.first_name} {BUS}",
     }
 
-    updated = StudentData(first_name="Alice", student_id="student1", speed=30)
+    updated = StudentData(
+        first_name="Alice",
+        student_id="student1",
+        telemetry=VehicleTelemetry(speed=30),
+    )
     coordinator.data = {student.student_id: updated}
     assert entity.student is updated
 
@@ -39,4 +43,4 @@ async def test_hcb_entity_properties() -> None:
     assert entity.available is False
     with patch.object(entity, "async_write_ha_state") as mock_write:
         entity._handle_coordinator_update()
-        mock_write.assert_not_called()
+        mock_write.assert_called_once()

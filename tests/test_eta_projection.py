@@ -80,6 +80,7 @@ def test_projection_bridges_gap_without_refreshing_confirmed_progress() -> None:
     "mode",
     [
         "missing_speed",
+        "bool_speed",
         "negative_speed",
         "nan_speed",
         "fast_speed",
@@ -102,6 +103,7 @@ def test_projection_rejects_insufficient_or_conflicting_evidence(mode: str) -> N
             point,
             speed={
                 "missing_speed": None,
+                "bool_speed": True,
                 "negative_speed": -1,
                 "nan_speed": float("nan"),
                 "fast_speed": 100,
@@ -169,6 +171,11 @@ def test_route_position_follows_bends_and_rejects_long_gaps() -> None:
     assert point.latitude == 35.001
     assert -80 < point.longitude < -79.999
     assert route_position(trip, BASE, 10000) is None
+    stationary = Trip(
+        (points[0], Point(BASE + timedelta(seconds=10), 35, -80)),
+        BASE + timedelta(seconds=10),
+    )
+    assert route_position(stationary, BASE, 0) == points[0]
     long_gap = replace(
         trip,
         points=(points[0], replace(points[1], timestamp=BASE + timedelta(minutes=5))),

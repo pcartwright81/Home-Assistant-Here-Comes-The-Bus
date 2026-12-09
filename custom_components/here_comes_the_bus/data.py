@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import time
 from typing import TYPE_CHECKING
 
@@ -29,12 +29,20 @@ class HCBData:
     integration: Integration
 
 
-@dataclass
-class StudentData:
-    """Student data entity."""
+@dataclass(frozen=True, slots=True)
+class PeriodSchedule:
+    """Schedule window and reported arrival times for one service period."""
 
-    first_name: str
-    student_id: str
+    start_time: time
+    end_time: time
+    school_arrival_time: time | None = None
+    stop_arrival_time: time | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VehicleTelemetry:
+    """Live telemetry snapshot reported for a student's assigned bus."""
+
     bus_name: str | None = None
     latitude: float | None = None
     longitude: float | None = None
@@ -46,18 +54,25 @@ class StudentData:
     address: str | None = None
     message_code: int | None = None
     display_on_map: bool | None = None
-    am_school_arrival_time: time | None = None
-    am_stop_arrival_time: time | None = None
-    mid_school_arrival_time: time | None = None
-    mid_stop_arrival_time: time | None = None
-    pm_school_arrival_time: time | None = None
-    pm_stop_arrival_time: time | None = None
-    am_start_time: time = field(default_factory=lambda: time(6, 0))
-    am_end_time: time = field(default_factory=lambda: time(9, 0))
-    mid_start_time: time = field(default_factory=lambda: time(11, 0))
-    mid_end_time: time = field(default_factory=lambda: time(13, 0))
-    pm_start_time: time = field(default_factory=lambda: time(14, 0))
-    pm_end_time: time = field(default_factory=lambda: time(16, 0))
+
+
+def default_schedules() -> dict[str, PeriodSchedule]:
+    """Return default service windows for AM, MID, and PM periods."""
+    return {
+        "am": PeriodSchedule(time(6, 0), time(9, 0)),
+        "mid": PeriodSchedule(time(11, 0), time(13, 0)),
+        "pm": PeriodSchedule(time(14, 0), time(16, 0)),
+    }
+
+
+@dataclass
+class StudentData:
+    """Student data entity."""
+
+    first_name: str
+    student_id: str
+    telemetry: VehicleTelemetry = field(default_factory=VehicleTelemetry)
+    schedules: dict[str, PeriodSchedule] = field(default_factory=default_schedules)
     has_mid_stops: bool = False
     eta_stops: dict[str, Stop] = field(default_factory=dict)
     stop_eta: float | None = None
@@ -66,3 +81,11 @@ class StudentData:
     stop_visit_inferred: bool | None = None
     eta_estimate: Estimate | None = None
     eta_period: str | None = None
+
+    def snapshot(self) -> StudentData:
+        """Return an isolated copy safe for concurrent refresh mutations."""
+        return replace(
+            self,
+            schedules=dict(self.schedules),
+            eta_stops=dict(self.eta_stops),
+        )

@@ -14,6 +14,7 @@ from homeassistant.const import Platform
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.loader import async_get_loaded_integration
 
 from .const import BUS, DOMAIN, ETA_ENTITY_KEYS, LOGGER
@@ -53,6 +54,13 @@ async def async_migrate_entry(hass: HomeAssistant, entry: HCBConfigEntry) -> boo
         _, key = entity_entry.unique_id.split(marker, 1)
         new_unique_id = f"{student_id}_{key}".lower()
         if new_unique_id != entity_entry.unique_id:
+            if ent_reg.async_get_entity_id(entity_entry.domain, DOMAIN, new_unique_id):
+                LOGGER.warning(
+                    "Skipping migration for %s; target unique_id %s already exists",
+                    entity_entry.entity_id,
+                    new_unique_id,
+                )
+                continue
             LOGGER.debug(
                 "Migrating entity %s unique_id from %s to %s",
                 entity_entry.entity_id,
@@ -96,11 +104,23 @@ async def async_unload_entry(
     hass: HomeAssistant,
     entry: HCBConfigEntry,
 ) -> bool:
-    """Handle removal of an entry."""
+    """Handle unloading of an entry."""
     runtime = getattr(entry, "runtime_data", None)
     if runtime is not None and hasattr(runtime, "coordinator"):
         await runtime.coordinator.eta.async_flush_completion()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(
+    hass: HomeAssistant,
+    entry: HCBConfigEntry,
+) -> None:
+    """Delete persisted ETA storage when a config entry is removed."""
+    for key in (
+        f"{DOMAIN}.eta_completed.{entry.entry_id}",
+        f"{DOMAIN}.eta_trips.{entry.entry_id}",
+    ):
+        await Store(hass, 1, key).async_remove()
 
 
 async def async_reload_entry(

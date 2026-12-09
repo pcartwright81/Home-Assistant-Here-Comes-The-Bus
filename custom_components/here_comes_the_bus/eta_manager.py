@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
-from dataclasses import replace
-from datetime import date, datetime, time, timedelta
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time
 from typing import TYPE_CHECKING
 
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -23,6 +23,7 @@ from .const import (
 from .eta import (
     DIRECTION_DEGREES,
     MAX_AGE,
+    MAX_CLOCK_SKEW,
     MAX_GAP,
     Estimate,
     Journey,
@@ -33,12 +34,30 @@ from .eta import (
     street_name,
     valid_coordinates,
 )
+from .eta_archive import archive_key
 from .eta_history import History
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
     from .data import HCBConfigEntry, StudentData
+
+type JourneyKey = tuple[str, str, Stop]
+
+
+@dataclass(frozen=True, slots=True)
+class _EvaluationContext:
+    """Grouped context for evaluating a single student's ETA update."""
+
+    student: StudentData
+    period: str
+    stop: Stop
+    now: datetime
+    journey_key: JourneyKey
+    completion_key: str
+    infer_stop: bool
+    stop_announcements: bool
+    override: float | None
 
 
 class ETAManager:
@@ -55,7 +74,7 @@ class ETAManager:
             is not False
         )
         self.history = History(hass, config_entry.entry_id) if self.enabled else None
-        self._journeys: dict[tuple, Journey] = {}
+        self._journeys: dict[JourneyKey, Journey] = {}
         self._suppressed: set[str] = set()
         self._arrived: set[str] = set()
         self._reported: set[str] = set()
@@ -74,16 +93,26 @@ class ETAManager:
         if self._store is None:
             return
         try:
-            saved = await self._store.async_load() or {}
-        except OSError:
+            saved = await self._store.async_load()
+        except OSError, HomeAssistantError:
             LOGGER.warning("Unable to read bus ETA completion state", exc_info=True)
+            return
+        if not isinstance(saved, dict):
             return
         today = dt_util.now().date()
         if saved.get("day") == today.isoformat():
             self._day = today
-            self._arrived = set(saved.get("visits", []))
-            self._reported = set(saved.get("reported", []))
-            self._suppressed = set(saved.get("suppressed", []))
+            self._arrived = {
+                item for item in (saved.get("visits") or ()) if isinstance(item, str)
+            }
+            self._reported = {
+                item for item in (saved.get("reported") or ()) if isinstance(item, str)
+            }
+            self._suppressed = {
+                item
+                for item in (saved.get("suppressed") or ())
+                if isinstance(item, str)
+            }
 
     def reset_cycle(self, now: datetime) -> None:
         """Drop runtime state at the next local day."""
@@ -114,7 +143,7 @@ class ETAManager:
                         "suppressed": sorted(self._suppressed),
                     }
                 )
-            except OSError:
+            except OSError, HomeAssistantError:
                 LOGGER.warning(
                     "Unable to save bus ETA completion state; will retry next update",
                     exc_info=True,
@@ -230,32 +259,35 @@ class ETAManager:
             stop_visit_inferred=stop_visit_inferred,
         )
 
-    def position_reason(
+    def validate_position(
         self,
         student: StudentData,
         stop: Stop,
         now: datetime,
         *,
         moving: bool,
-    ) -> str | None:
-        """Distinguish service, visibility, validity, and freshness failures."""
-        stamp = student.log_time
+    ) -> Point | str:
+        """Validate live telemetry and construct a Point or return a failure reason."""
+        telemetry = student.telemetry
+        stamp = telemetry.log_time
         if not moving or (
             stamp is not None and not stop.start <= stamp.time() <= stop.end
         ):
             return "outside_service_window"
-        if student.display_on_map is not True:
+        if telemetry.display_on_map is not True:
             return "gps_hidden"
+        lat = telemetry.latitude
+        lon = telemetry.longitude
         if (
-            student.latent is not False
-            or student.latitude is None
-            or student.longitude is None
-            or not valid_coordinates(student.latitude, student.longitude)
+            telemetry.latent is not False
+            or lat is None
+            or lon is None
+            or not valid_coordinates(lat, lon)
         ):
             return "gps_invalid"
-        if stamp is None or not timedelta(0) <= now - stamp <= MAX_AGE:
+        if stamp is None or not -MAX_CLOCK_SKEW <= now - stamp <= MAX_AGE:
             return "gps_stale"
-        return None
+        return Point(stamp, lat, lon, telemetry.speed, street_name(telemetry.address))
 
     async def async_update_student(
         self,
@@ -280,52 +312,51 @@ class ETAManager:
         if stop is None:
             self._apply_state(student, eta_estimate=Estimate(reason="no_destination"))
             return
-        key = (student.student_id, resolved_period, stop)
-        completion_key = json.dumps(
-            (
-                student.student_id,
-                resolved_period,
-                stop.stop_id,
-                stop.latitude,
-                stop.longitude,
-            )
-        )
         infer_stop, stop_announcements, override = self._options(
             student, resolved_period
         )
-        await self._async_reported_completion(
-            student, resolved_period, stop, now, completion_key, key, override
-        )
-        if completion_key in self._reported or (
-            infer_stop and completion_key in self._arrived
-        ):
-            self.set_done(
-                student,
-                reported=completion_key in self._reported,
-                period=resolved_period,
-            )
-            return
-        suppressed = stop_announcements and completion_key in self._suppressed
-        reason = self.position_reason(student, stop, now, moving=moving)
-        if reason is not None:
-            self._apply_state(
-                student,
-                eta_status="passed" if suppressed else "unknown",
-                eta_estimate=Estimate(reason=reason),
-                eta_period=resolved_period,
-            )
-            return
-        await self._async_evaluate_position(
-            student,
+        ctx = _EvaluationContext(
+            student=student,
             period=resolved_period,
             stop=stop,
             now=now,
-            key=key,
-            completion_key=completion_key,
+            journey_key=(student.student_id, resolved_period, stop),
+            completion_key=archive_key(student.student_id, resolved_period, stop),
             infer_stop=infer_stop,
             stop_announcements=stop_announcements,
             override=override,
         )
+        position = self.validate_position(student, stop, now, moving=moving)
+        if isinstance(position, Point) and ctx.completion_key not in self._reported:
+            journey = self._journeys.setdefault(ctx.journey_key, Journey())
+            if (
+                journey.visit.last is None
+                or position.timestamp >= journey.visit.last.timestamp
+            ) and (
+                not journey.recorded
+                or position.timestamp > journey.recorded[-1].timestamp
+            ):
+                journey.recorded.append(position)
+        await self._async_reported_completion(ctx)
+        if ctx.completion_key in self._reported or (
+            ctx.infer_stop and ctx.completion_key in self._arrived
+        ):
+            self.set_done(
+                student,
+                reported=ctx.completion_key in self._reported,
+                period=ctx.period,
+            )
+            return
+        suppressed = ctx.stop_announcements and ctx.completion_key in self._suppressed
+        if isinstance(position, str):
+            self._apply_state(
+                student,
+                eta_status="passed" if suppressed else "unknown",
+                eta_estimate=Estimate(reason=position),
+                eta_period=ctx.period,
+            )
+            return
+        await self._async_evaluate_position(ctx, position)
 
     def _resolve_period(
         self, student: StudentData, period: str, now: datetime, *, moving: bool
@@ -341,63 +372,41 @@ class ETAManager:
                 return max(elapsed)[1]
         return period
 
-    async def _async_evaluate_position(  # noqa: PLR0913
-        self,
-        student: StudentData,
-        *,
-        period: str,
-        stop: Stop,
-        now: datetime,
-        key: tuple,
-        completion_key: str,
-        infer_stop: bool,
-        stop_announcements: bool,
-        override: float | None,
+    async def _async_evaluate_position(
+        self, ctx: _EvaluationContext, point: Point
     ) -> None:
         """Match a validated GPS fix against history and publish the final ETA state."""
-        point = Point(
-            student.log_time,  # type: ignore[arg-type]
-            student.latitude,  # type: ignore[arg-type]
-            student.longitude,  # type: ignore[arg-type]
-            student.speed,
-            street_name(student.address),
-        )
-        journey = self._journeys.setdefault(key, Journey())
+        journey = self._journeys.setdefault(ctx.journey_key, Journey())
         if (
             journey.visit.last is not None
             and point.timestamp < journey.visit.last.timestamp
         ):
             self._apply_state(
-                student,
+                ctx.student,
                 eta_status="passed"
-                if stop_announcements and completion_key in self._suppressed
+                if ctx.stop_announcements and ctx.completion_key in self._suppressed
                 else "unknown",
                 eta_estimate=Estimate(reason="gps_out_of_order"),
-                eta_period=period,
+                eta_period=ctx.period,
             )
             return
-        trips = await self.history.async_trips(student, period, stop, now, override)
-        result, stopped, passed = journey.observe(point, stop, trips, override)
-        inferred_flag = False if infer_stop else None
-        if infer_stop and stopped:
-            await self._async_inferred_completion(
-                student,
-                period,
-                stop,
-                now,
-                journey,
-                override,
-                completion_key,
-                suppress=stop_announcements,
-            )
-            self.set_done(student, len(trips), period=period)
+        trips = await self.history.async_trips(
+            ctx.student, ctx.period, ctx.stop, ctx.now, ctx.override
+        )
+        result, stopped, passed = journey.observe(point, ctx.stop, trips, ctx.override)
+        inferred_flag = False if ctx.infer_stop else None
+        if ctx.infer_stop and stopped:
+            await self._async_inferred_completion(ctx, journey)
+            self.set_done(ctx.student, len(trips), period=ctx.period)
             return
-        if stop_announcements and (passed or completion_key in self._suppressed):
-            if completion_key not in self._suppressed:
-                self._suppressed.add(completion_key)
-                await self.async_save_completion(now)
+        if ctx.stop_announcements and (
+            passed or ctx.completion_key in self._suppressed
+        ):
+            if ctx.completion_key not in self._suppressed:
+                self._suppressed.add(ctx.completion_key)
+                await self.async_save_completion(ctx.now)
             self._apply_state(
-                student,
+                ctx.student,
                 eta_status="passed",
                 eta_estimate=Estimate(
                     source="final_approach_passed",
@@ -405,71 +414,56 @@ class ETAManager:
                     available_trips=len(trips),
                     reason="passed",
                 ),
-                eta_period=period,
+                eta_period=ctx.period,
                 stop_visit_inferred=inferred_flag,
             )
             return
         self.set_estimate(
-            student,
+            ctx.student,
             result,
-            now=now,
-            period=period,
+            now=ctx.now,
+            period=ctx.period,
             stop_visit_inferred=inferred_flag,
         )
 
-    async def _async_inferred_completion(  # noqa: PLR0913, PLR0917
-        self,
-        student: StudentData,
-        period: str,
-        stop: Stop,
-        now: datetime,
-        journey: Journey,
-        direction: float | None,
-        completion_key: str,
-        *,
-        suppress: bool,
+    async def _async_inferred_completion(
+        self, ctx: _EvaluationContext, journey: Journey
     ) -> None:
         """Archive an inferred approach and persist its independent completion latch."""
-        trip = completed_trip(journey.recorded, stop, direction)
+        trip = completed_trip(journey.recorded, ctx.stop, ctx.override)
         if trip is not None and self.history is not None:
             await self.history.async_remember(
-                student, period, stop, now, trip, direction
+                ctx.student, ctx.period, ctx.stop, ctx.now, trip, ctx.override
             )
-        self._arrived.add(completion_key)
-        if suppress:
-            self._suppressed.add(completion_key)
-        await self.async_save_completion(now)
+        self._arrived.add(ctx.completion_key)
+        if ctx.stop_announcements:
+            self._suppressed.add(ctx.completion_key)
+        await self.async_save_completion(ctx.now)
 
-    async def _async_reported_completion(  # noqa: PLR0913, PLR0917
-        self,
-        student: StudentData,
-        period: str,
-        stop: Stop,
-        now: datetime,
-        completion_key: str,
-        journey_key: tuple,
-        direction: float | None,
-    ) -> None:
+    async def _async_reported_completion(self, ctx: _EvaluationContext) -> None:
         """Require a new report and recent approach, never yesterday's time alone."""
-        if completion_key in self._reported:
+        if ctx.completion_key in self._reported:
             return
-        report = getattr(student, f"{period}_stop_arrival_time")
-        changed = (
-            completion_key in self._reports and self._reports[completion_key] != report
-        )
-        self._reports[completion_key] = report
-        if not changed or report is None:
+        report = ctx.student.schedules[ctx.period].stop_arrival_time
+        if ctx.completion_key not in self._reports:
+            self._reports[ctx.completion_key] = report
             return
-        arrival = datetime.combine(now.date(), report, now.tzinfo)
-        journey = self._journeys.get(journey_key)
-        if journey is None or not timedelta(0) <= now - arrival <= MAX_GAP:
+        if report is None or self._reports[ctx.completion_key] == report:
             return
-        trip = reported_trip(journey.recorded, stop, arrival, direction)
+        arrival = datetime.combine(ctx.now.date(), report, ctx.now.tzinfo)
+        if ctx.now - arrival > MAX_GAP:
+            self._reports[ctx.completion_key] = report
+            return
+        journey = self._journeys.get(ctx.journey_key)
+        if ctx.now - arrival < -MAX_CLOCK_SKEW or journey is None:
+            return
+        trip = reported_trip(journey.recorded, ctx.stop, arrival, ctx.override)
         if trip is None:
             return
-        self._reported.add(completion_key)
-        await self.async_save_completion(now)
+        self._reports[ctx.completion_key] = report
+        self._reported.add(ctx.completion_key)
+        await self.async_save_completion(ctx.now)
         if self.history is not None:
             await self.history.async_remember(
-                student, period, stop, now, trip, direction
+                ctx.student, ctx.period, ctx.stop, ctx.now, trip, ctx.override
             )

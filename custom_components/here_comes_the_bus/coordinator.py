@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from calendar import SATURDAY
-from dataclasses import replace
 from datetime import datetime, time, timedelta
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 from hcb_soap_client import HcbApiError, HcbSoapClient
@@ -17,14 +16,16 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    API_TIMEOUT_SECONDS,
     CONF_SCHOOL_CODE,
     CONF_START_TIME_OFFSET,
     CONF_UPDATE_INTERVAL,
     DEFAULT_START_TIME_OFFSET,
+    DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
     LOGGER,
 )
-from .data import HCBConfigEntry, StudentData
+from .data import HCBConfigEntry, PeriodSchedule, StudentData, VehicleTelemetry
 from .eta import Stop, valid_coordinates
 from .eta_manager import ETAManager
 
@@ -45,6 +46,13 @@ class TimeOfDay(StrEnum):
     PM = "6E7A050E-0295-4200-8EDC-3611BB5DE1C1"
 
 
+PERIOD_BY_TIME_OF_DAY: dict[str, str] = {
+    TimeOfDay.AM: "am",
+    TimeOfDay.MID: "mid",
+    TimeOfDay.PM: "pm",
+}
+
+
 class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
     """Define a data coordinator."""
 
@@ -57,14 +65,20 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
         client: HcbSoapClient | None = None,
     ) -> None:
         """Initialize the coordinator."""
+        options = getattr(config_entry, "options", None)
+        interval = (
+            options.get(CONF_UPDATE_INTERVAL) if isinstance(options, dict) else None
+        )
+        if interval is None:
+            interval = config_entry.data.get(
+                CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL
+            )
         super().__init__(
             hass,
             LOGGER,
             config_entry=config_entry,
             name=DOMAIN,
-            update_interval=timedelta(
-                seconds=config_entry.data.get(CONF_UPDATE_INTERVAL, 20)
-            ),
+            update_interval=timedelta(seconds=interval),
             always_update=False,
         )
         self._client = client
@@ -97,9 +111,10 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
             await self.eta.async_load_completion()
         try:
             if not self._school_id:
-                self._school_id = await self._api_client.get_school_id(
-                    self.config_entry.data[CONF_SCHOOL_CODE]
-                )
+                async with asyncio.timeout(API_TIMEOUT_SECONDS):
+                    self._school_id = await self._api_client.get_school_id(
+                        self.config_entry.data[CONF_SCHOOL_CODE]
+                    )
         except (HcbApiError, aiohttp.ClientError, TimeoutError, OSError) as err:
             msg = f"Unable to connect to Here Comes The Bus: {err}"
             raise UpdateFailed(msg) from err
@@ -109,11 +124,12 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
             raise ConfigEntryAuthFailed(msg)
 
         try:
-            user_info = await self._api_client.get_parent_info(
-                self._school_id,
-                self.config_entry.data[CONF_USERNAME],
-                self.config_entry.data[CONF_PASSWORD],
-            )
+            async with asyncio.timeout(API_TIMEOUT_SECONDS):
+                user_info = await self._api_client.get_parent_info(
+                    self._school_id,
+                    self.config_entry.data[CONF_USERNAME],
+                    self.config_entry.data[CONF_PASSWORD],
+                )
         except (HcbApiError, aiohttp.ClientError, TimeoutError, OSError) as err:
             msg = f"Unable to connect to Here Comes The Bus: {err}"
             raise UpdateFailed(msg) from err
@@ -123,21 +139,18 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
             raise ConfigEntryAuthFailed(msg)
 
         self._parent_id = user_info.account_id
-        students: dict[str, StudentData] = (
-            {
-                sid: replace(student, eta_stops=dict(student.eta_stops))
-                for sid, student in self.data.items()
-            }
-            if self.data
-            else {
-                student.student_id: StudentData(student.first_name, student.student_id)
-                for student in user_info.students
-            }
-        )
+        students: dict[str, StudentData] = {
+            student.student_id: (
+                self.data[student.student_id].snapshot()
+                if student.student_id in self.data
+                else StudentData(student.first_name, student.student_id)
+            )
+            for student in user_info.students
+        }
         active_tod = self._get_time_of_day_id(dt_util.now().time())
         semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
 
-        await asyncio.gather(
+        results = await asyncio.gather(
             *(
                 self._async_load_student_schedule(
                     student, user_info.times, active_tod, semaphore
@@ -145,6 +158,9 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
                 for student in students.values()
             )
         )
+        if students and user_info.times and not any(results):
+            msg = "Unable to load Here Comes The Bus schedules for any student"
+            raise UpdateFailed(msg)
         self.data = students
         self._setup_just_completed = True
         LOGGER.debug("Initialization Complete")
@@ -152,16 +168,17 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
     async def _async_load_student_schedule(
         self,
         student_data: StudentData,
-        times: list,
+        times: list[Any],
         active_tod: str,
         semaphore: asyncio.Semaphore,
-    ) -> None:
+    ) -> bool:
         """Load AM/MID/PM stop schedules for a single student with fault isolation."""
         fallback_location: VehicleLocation | None = None
         active_location_set = False
+        succeeded = 0
         for time_of_day in times:
             try:
-                async with semaphore:
+                async with semaphore, asyncio.timeout(API_TIMEOUT_SECONDS):
                     stop_response = await self._api_client.get_stop_info(
                         self._school_id,
                         self._parent_id,
@@ -185,7 +202,11 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
                 )
                 continue
 
-            if time_of_day.id == active_tod:
+            succeeded += 1
+            if (
+                time_of_day.id == active_tod
+                and stop_response.vehicle_location is not None
+            ):
                 self._update_vehicle_location(
                     student_data, stop_response.vehicle_location
                 )
@@ -210,16 +231,14 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
                 )
         if not active_location_set and fallback_location is not None:
             self._update_vehicle_location(student_data, fallback_location)
+        return succeeded > 0
 
     async def _async_update_data(self) -> dict[str, StudentData]:
         """Refresh moving students concurrently and return fresh data snapshots."""
         now = dt_util.now()
         if self._setup_just_completed:
             self._setup_just_completed = False
-            updated = {
-                sid: replace(student, eta_stops=dict(student.eta_stops))
-                for sid, student in self.data.items()
-            }
+            updated = {sid: student.snapshot() for sid, student in self.data.items()}
             for student in updated.values():
                 await self._async_update_eta(student, now=now)
             return updated
@@ -232,20 +251,28 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
             student_id: str, current: StudentData
         ) -> tuple[str, StudentData]:
             nonlocal moving_attempted, moving_failed
-            snapshot = replace(current, eta_stops=dict(current.eta_stops))
-            moving = self._student_is_moving(snapshot, now)
+            snapshot = current.snapshot()
+            active = (
+                self._active_period(snapshot, now.time())
+                if self._student_is_moving(snapshot, now)
+                else None
+            )
+            moving = active is not None
             if moving:
                 moving_attempted += 1
+                period_name, tod_id = active
                 try:
-                    async with semaphore:
+                    async with semaphore, asyncio.timeout(API_TIMEOUT_SECONDS):
                         stops = await self._api_client.get_stop_info(
                             self._school_id,
                             self._parent_id,
                             snapshot.student_id,
-                            self._get_time_of_day_id(now.time()),
+                            tod_id,
                         )
-                    self._update_vehicle_location(snapshot, stops.vehicle_location)
-                    self._update_stops(snapshot, stops.student_stops)
+                    candidate = snapshot.snapshot()
+                    self._update_vehicle_location(candidate, stops.vehicle_location)
+                    self._update_stops(candidate, stops.student_stops)
+                    snapshot = candidate
                 except (
                     HcbApiError,
                     aiohttp.ClientError,
@@ -259,7 +286,11 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
                         snapshot.student_id,
                         err,
                     )
-            await self._async_update_eta(snapshot, now=now, moving=moving)
+            else:
+                period_name = self._period_name(now.time())
+            await self._async_update_eta(
+                snapshot, now=now, moving=moving, period=period_name
+            )
             return student_id, snapshot
 
         pairs = await asyncio.gather(
@@ -276,36 +307,51 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
         *,
         now: datetime | None = None,
         moving: bool | None = None,
+        period: str | None = None,
     ) -> None:
         """Delegate ETA update for a student snapshot to ETAManager."""
         current_time = now if now is not None else dt_util.now()
-        is_moving = (
-            moving
-            if moving is not None
-            else self._student_is_moving(student, current_time)
+        active = (
+            self._active_period(student, current_time.time())
+            if current_time.weekday() < SATURDAY
+            else None
         )
-        period = self._period_name(current_time.time())
+        is_moving = moving if moving is not None else active is not None
+        resolved_period = (
+            period
+            if period is not None
+            else (
+                active[0]
+                if active is not None
+                else self._period_name(current_time.time())
+            )
+        )
         await self.eta.async_update_student(
-            student, moving=is_moving, period=period, now=current_time
+            student, moving=is_moving, period=resolved_period, now=current_time
         )
+
+    def _active_period(
+        self, student_data: StudentData, time_now: time
+    ) -> tuple[str, TimeOfDay] | None:
+        """Match the scheduled period window covering time_now."""
+        windows: list[tuple[str, TimeOfDay]] = [("am", TimeOfDay.AM)]
+        if student_data.has_mid_stops:
+            windows.append(("mid", TimeOfDay.MID))
+        windows.append(("pm", TimeOfDay.PM))
+        for name, tod in windows:
+            schedule = student_data.schedules[name]
+            if schedule.start_time <= time_now <= schedule.end_time:
+                return name, tod
+        return None
 
     def _student_is_moving(
         self, student_data: StudentData, now: datetime | None = None
     ) -> bool:
         """Check to see if the student should be moving on the bus."""
         dt_now = now if now is not None else dt_util.now()
-        time_now = dt_now.time()
-
         if dt_now.weekday() >= SATURDAY:
             return False
-        if self._is_am(time_now):
-            return student_data.am_start_time <= time_now <= student_data.am_end_time
-        if self._is_mid(time_now):
-            if not student_data.has_mid_stops:
-                return False
-            return student_data.mid_start_time <= time_now <= student_data.mid_end_time
-
-        return student_data.pm_start_time <= time_now <= student_data.pm_end_time
+        return self._active_period(student_data, dt_now.time()) is not None
 
     def _localize_log_time(self, log_time: datetime | None) -> datetime | None:
         """Attach or convert log_time into the local HA timezone safely."""
@@ -319,30 +365,23 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
         self, student_data: StudentData, vehicle_location: VehicleLocation | None
     ) -> None:
         """Update student data with the provided vehicle location information."""
-        if vehicle_location:
-            student_data.address = vehicle_location.address
-            student_data.bus_name = vehicle_location.name
-            student_data.display_on_map = vehicle_location.display_on_map
-            student_data.heading = vehicle_location.heading
-            student_data.ignition = vehicle_location.ignition
-            student_data.latent = vehicle_location.latent
-            student_data.latitude = vehicle_location.latitude
-            student_data.longitude = vehicle_location.longitude
-            student_data.log_time = self._localize_log_time(vehicle_location.log_time)
-            student_data.message_code = vehicle_location.message_code
-            student_data.speed = vehicle_location.speed
-        else:
-            student_data.address = None
-            student_data.bus_name = None
-            student_data.display_on_map = None
-            student_data.heading = None
-            student_data.ignition = None
-            student_data.latent = None
-            student_data.latitude = None
-            student_data.longitude = None
-            student_data.log_time = None
-            student_data.message_code = None
-            student_data.speed = None
+        student_data.telemetry = (
+            VehicleTelemetry(
+                address=vehicle_location.address,
+                bus_name=vehicle_location.name,
+                display_on_map=vehicle_location.display_on_map,
+                heading=vehicle_location.heading,
+                ignition=vehicle_location.ignition,
+                latent=vehicle_location.latent,
+                latitude=vehicle_location.latitude,
+                longitude=vehicle_location.longitude,
+                log_time=self._localize_log_time(vehicle_location.log_time),
+                message_code=vehicle_location.message_code,
+                speed=vehicle_location.speed,
+            )
+            if vehicle_location
+            else VehicleTelemetry()
+        )
 
     def _update_stops(
         self, student_data: StudentData, stops: list[StudentStop]
@@ -357,56 +396,43 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
         if any(stop.time_of_day_id != stops[0].time_of_day_id for stop in stops):
             msg = "Time of day must match for this function to work"
             raise ValueError(msg)
+        period = PERIOD_BY_TIME_OF_DAY.get(stops[0].time_of_day_id)
+        if period is None:
+            msg = "Invalid time of day ID. Cannot update stops."
+            raise ValueError(msg)
         if self.eta_enabled:
             self._update_eta_stop(student_data, stops)
-        school = "School"
-        stop = "Stop"
-        if stops[0].time_of_day_id == TimeOfDay.AM:
-            student_data.am_start_time = self._get_start_time(stops)
-            student_data.am_end_time = self._get_end_time(stops)
-            student_data.am_school_arrival_time = self._get_stop_time(stops, school)
-            student_data.am_stop_arrival_time = self._get_stop_time(stops, stop)
-            return
-        if stops[0].time_of_day_id == TimeOfDay.MID:
-            student_data.mid_start_time = self._get_start_time(stops)
-            student_data.mid_end_time = self._get_end_time(stops)
-            student_data.mid_school_arrival_time = self._get_stop_time(stops, school)
-            student_data.mid_stop_arrival_time = self._get_stop_time(stops, stop)
-            return
-        if stops[0].time_of_day_id == TimeOfDay.PM:
-            student_data.pm_start_time = self._get_start_time(stops)
-            student_data.pm_end_time = self._get_end_time(stops)
-            student_data.pm_school_arrival_time = self._get_stop_time(stops, school)
-            student_data.pm_stop_arrival_time = self._get_stop_time(stops, stop)
-            return
-        msg = "Invalid time of day ID. Cannot update stops."
-        raise ValueError(msg)
+        student_data.schedules[period] = PeriodSchedule(
+            start_time=self._get_start_time(stops),
+            end_time=self._get_end_time(stops),
+            school_arrival_time=self._get_stop_time(stops, "School"),
+            stop_arrival_time=self._get_stop_time(stops, "Stop"),
+        )
 
     def _update_eta_stop(self, student: StudentData, stops: list[StudentStop]) -> None:
         """Keep destination identity separate from reported actual arrival times."""
-        periods = {TimeOfDay.AM: "am", TimeOfDay.MID: "mid", TimeOfDay.PM: "pm"}
-        period = periods.get(stops[0].time_of_day_id)
+        period = PERIOD_BY_TIME_OF_DAY.get(stops[0].time_of_day_id)
         if period is None:
             return
-        student.eta_stops.pop(period, None)
         destination = next((stop for stop in stops if stop.stop_type == "Stop"), None)
         if destination is None:
+            student.eta_stops.pop(period, None)
             return
         if (
             isinstance(destination.latitude, bool)
             or isinstance(destination.longitude, bool)
             or not isinstance(destination.latitude, int | float)
             or not isinstance(destination.longitude, int | float)
+            or not valid_coordinates(destination.latitude, destination.longitude)
         ):
             return
-        if valid_coordinates(destination.latitude, destination.longitude):
-            student.eta_stops[period] = Stop(
-                str(destination.stop_id),
-                destination.latitude,
-                destination.longitude,
-                self._get_start_time(stops),
-                self._get_end_time(stops),
-            )
+        student.eta_stops[period] = Stop(
+            str(destination.stop_id),
+            destination.latitude,
+            destination.longitude,
+            self._get_start_time(stops),
+            self._get_end_time(stops),
+        )
 
     def _period_name(self, check_time: time) -> str:
         """Return 'am', 'mid', or 'pm' for a local time."""
@@ -454,7 +480,9 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
         earliest = min(stop.start_time for stop in stops)
         if delta_minutes is None:
             delta_minutes = self._start_time_offset
-        return self._adjust_time(earliest, delta_minutes)
+        return min(
+            self._adjust_time(earliest, delta_minutes), self._get_end_time(stops)
+        )
 
     def _get_end_time(self, stops: list[StudentStop]) -> time:
         latest = max(stop.start_time for stop in stops)

@@ -34,8 +34,8 @@ DEVICE_TRACKERS = (
     HCBTrackerEntityDescription(
         name=None,
         key="location",
-        latitude_fn=lambda x: x.latitude,
-        longitude_fn=lambda x: x.longitude,
+        latitude_fn=lambda x: x.telemetry.latitude,
+        longitude_fn=lambda x: x.telemetry.longitude,
     ),
 )
 
@@ -85,11 +85,12 @@ class HCBTracker(HCBEntity, TrackerEntity):
     @property
     def extra_state_attributes(self) -> dict[str, object]:
         """Record GPS freshness alongside positions for future ETA reconstruction."""
+        telemetry = self.student.telemetry
         return {
-            "eta_speed": self.student.speed,
-            "eta_log_time": self.student.log_time.isoformat()
-            if self.student.log_time
+            "eta_speed": telemetry.speed,
+            "eta_log_time": telemetry.log_time.isoformat()
+            if telemetry.log_time
             else None,
-            "eta_gps_valid": self.student.display_on_map is True
-            and self.student.latent is False,
+            "eta_gps_valid": telemetry.display_on_map is True
+            and telemetry.latent is False,
         }

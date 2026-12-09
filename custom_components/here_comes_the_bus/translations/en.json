@@ -14,6 +14,7 @@
         "title": "Reauthenticate Here Comes The Bus",
         "description": "Update your Here Comes The Bus credentials.",
         "data": {
+          "school_code": "School Code",
           "username": "Username",
           "password": "Password"
         }
@@ -26,7 +27,8 @@
     },
     "abort": {
       "already_configured": "Account is already configured.",
-      "reauth_successful": "Reauthentication was successful."
+      "reauth_successful": "Reauthentication was successful.",
+      "wrong_account": "The credentials belong to a different Here Comes The Bus account."
     }
   },
   "options": {
@@ -38,6 +40,7 @@
           "arrival_estimates": "Enable arrival estimates",
           "infer_stop_visits": "Estimate missed pickup/drop-off",
           "stop_announcements_after_pass": "Pause announcements after the bus passes",
+          "update_interval": "Update Interval (s)",
           "start_time_offset": "Start time offset (minutes)",
           "student_id": "Change directions for"
         }
