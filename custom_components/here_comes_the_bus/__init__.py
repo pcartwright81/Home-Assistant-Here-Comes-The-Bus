@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import aiohttp
 from hcb_soap_client import HcbSoapClient
 from homeassistant.const import Platform
 from homeassistant.helpers import device_registry as dr
@@ -17,14 +18,24 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.loader import async_get_loaded_integration
 
-from .const import BUS, DOMAIN, ETA_ENTITY_KEYS, LOGGER
+from .const import (
+    API_TIMEOUT_SECONDS,
+    BUS,
+    DOMAIN,
+    ETA_ENTITY_KEYS,
+    LOGGER,
+    MID_ENTITY_KEYS,
+    STORAGE_VERSION,
+    eta_completed_storage_key,
+    eta_trips_storage_key,
+)
 from .coordinator import HCBDataCoordinator
 from .data import HCBData
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
-    from .data import HCBConfigEntry
+    from .data import HCBConfigEntry, StudentData
 
 PLATFORMS = [Platform.BINARY_SENSOR, Platform.DEVICE_TRACKER, Platform.SENSOR]
 CONFIG_ENTRY_VERSION = 2
@@ -32,7 +43,14 @@ CONFIG_ENTRY_VERSION = 2
 
 async def async_migrate_entry(hass: HomeAssistant, entry: HCBConfigEntry) -> bool:
     """Migrate v1 entries from first_name-based to student_id-based unique IDs."""
-    if entry.version >= CONFIG_ENTRY_VERSION:
+    if entry.version > CONFIG_ENTRY_VERSION:
+        LOGGER.error(
+            "Cannot downgrade config entry from version %s to %s",
+            entry.version,
+            CONFIG_ENTRY_VERSION,
+        )
+        return False
+    if entry.version == CONFIG_ENTRY_VERSION:
         return True
 
     ent_reg = er.async_get(hass)
@@ -83,9 +101,33 @@ def _remove_disabled_eta_entities(hass: HomeAssistant, entry_id: str) -> None:
             ent_reg.async_remove(entity_entry.entity_id)
 
 
+def _remove_orphaned_mid_entities(
+    hass: HomeAssistant, entry_id: str, students: dict[str, StudentData]
+) -> None:
+    """Remove orphaned mid-day sensors for students who no longer have mid stops."""
+    if not isinstance(students, dict):
+        return
+    without_mid = {
+        sid.lower() for sid, student in students.items() if not student.has_mid_stops
+    }
+    if not without_mid:
+        return
+    ent_reg = er.async_get(hass)
+    for entity_entry in er.async_entries_for_config_entry(ent_reg, entry_id):
+        if any(
+            entity_entry.unique_id == f"{sid}_{key}"
+            for sid in without_mid
+            for key in MID_ENTITY_KEYS
+        ):
+            ent_reg.async_remove(entity_entry.entity_id)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: HCBConfigEntry) -> bool:
     """Set up Here Comes the Bus integration from a config entry."""
-    client = HcbSoapClient(session=async_get_clientsession(hass))
+    client = HcbSoapClient(
+        session=async_get_clientsession(hass),
+        timeout=aiohttp.ClientTimeout(total=API_TIMEOUT_SECONDS),
+    )
     coordinator = HCBDataCoordinator(hass, entry, client=client)
     entry.runtime_data = HCBData(
         client=client,
@@ -95,6 +137,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HCBConfigEntry) -> bool:
     await coordinator.async_config_entry_first_refresh()
     if not coordinator.eta_enabled:
         _remove_disabled_eta_entities(hass, entry.entry_id)
+    _remove_orphaned_mid_entities(hass, entry.entry_id, coordinator.data)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
     return True
@@ -117,10 +160,10 @@ async def async_remove_entry(
 ) -> None:
     """Delete persisted ETA storage when a config entry is removed."""
     for key in (
-        f"{DOMAIN}.eta_completed.{entry.entry_id}",
-        f"{DOMAIN}.eta_trips.{entry.entry_id}",
+        eta_completed_storage_key(entry.entry_id),
+        eta_trips_storage_key(entry.entry_id),
     ):
-        await Store(hass, 1, key).async_remove()
+        await Store(hass, STORAGE_VERSION, key).async_remove()
 
 
 async def async_reload_entry(

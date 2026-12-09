@@ -8,7 +8,7 @@ import pytest
 from homeassistant.core import HomeAssistant, State
 
 from custom_components.here_comes_the_bus.coordinator import HCBDataCoordinator
-from custom_components.here_comes_the_bus.data import StudentData
+from custom_components.here_comes_the_bus.data import StudentData, VehicleTelemetry
 from custom_components.here_comes_the_bus.eta import (
     MPH_TO_MPS,
     PROJECTION_LIMIT,
@@ -200,8 +200,12 @@ def test_street_labels_are_optional_and_archives_remain_compatible() -> None:
     assert decode_trip(encoded) == trips[0]
     legacy = {**encoded, "points": [p[:4] for p in encoded["points"]]}
     assert all(p.street is None for p in decode_trip(legacy).points)
-    with pytest.raises(ValueError, match="Invalid archived point"):
+    with pytest.raises(ValueError, match="Invalid archived trip"):
         decode_trip({**encoded, "points": [["bad"]]})
+    with pytest.raises(ValueError, match="Invalid archived point"):
+        decode_trip({**encoded, "points": [["bad"], ["bad"]]})
+    with pytest.raises(ValueError, match="Invalid archived trip"):
+        decode_trip({**encoded, "source": "invalid_source"})
 
 
 async def test_projected_estimate_is_labelled_and_silences_announcements(
@@ -249,3 +253,82 @@ def test_stopped_projection_does_not_advance_route_progress() -> None:
         (trip.arrival - max(anchor.matches)).total_seconds()
     )
     assert age == 20
+
+
+def test_projection_handles_empty_samples() -> None:
+    """Empty sample sequences return cleanly without raising IndexError."""
+    _, trips, journey = projection_route()
+    trip = trips[0]
+    anchor = journey.progress[trip.arrival]
+    assert project_trip(trip, anchor, []) is None
+    assert project_arrival(trips, journey.progress, []).reason == "insufficient_matches"
+
+
+def test_route_position_and_recorder_points_reject_malformed_inputs(
+    hass: HomeAssistant,
+) -> None:
+    """Reject non-monotonic segments, boolean coords, and non-dict direction opts."""
+    from homeassistant.core import State  # noqa: PLC0415
+
+    from custom_components.here_comes_the_bus.const import (  # noqa: PLC0415
+        CONF_DIRECTIONS,
+    )
+    from custom_components.here_comes_the_bus.eta import (  # noqa: PLC0415
+        Trip,
+        recorder_points,
+        route_position,
+    )
+
+    points, _, _ = projection_route()
+    dup_ts = replace(points[1], timestamp=points[0].timestamp)
+    bad_trip = Trip(points=(points[0], dup_ts), arrival=points[-1].timestamp)
+    assert (
+        route_position(bad_trip, points[0].timestamp - timedelta(seconds=1), 10) is None
+    )
+
+    bool_state = State(
+        "device_tracker.bus",
+        "123 Main St",
+        {"latitude": True, "longitude": -80.0},
+        last_updated=points[0].timestamp,
+    )
+    assert list(recorder_points([bool_state])) == []
+
+    coordinator = HCBDataCoordinator(
+        hass, MagicMock(data={}, options={CONF_DIRECTIONS: "bad"}, entry_id="bad-dir")
+    )
+    student = StudentData("Alice", "s")
+    assert coordinator.eta._options(student, "am")[2] is None
+    student.telemetry = VehicleTelemetry(
+        latitude=35.0,
+        longitude=-80.0,
+        display_on_map=True,
+        latent=False,
+        log_time=None,
+    )
+    assert (
+        coordinator.eta.validate_position(
+            student, STOP, points[0].timestamp, moving=True
+        )
+        == "gps_stale"
+    )
+
+    # Journey.observe with empty trips retains existing progress anchors
+    _, route_trips, journey = projection_route()
+    assert (
+        route_position(route_trips[0], route_trips[0].points[0].timestamp, -10) is None
+    )
+    assert (
+        route_position(route_trips[0], route_trips[0].points[0].timestamp, float("nan"))
+        is None
+    )
+    saved_progress = dict(journey.progress)
+    assert saved_progress
+    journey.observe(points[4], STOP, [])
+    assert journey.progress == saved_progress
+    # Repeated Journey.record after a gap keeps new points without wiping on next poll
+    after_gap = replace(points[4], timestamp=points[4].timestamp + timedelta(minutes=5))
+    next_fix = replace(after_gap, timestamp=after_gap.timestamp + timedelta(seconds=20))
+    journey.record(after_gap)
+    journey.record(next_fix)
+    assert list(journey.recorded) == [after_gap, next_fix]

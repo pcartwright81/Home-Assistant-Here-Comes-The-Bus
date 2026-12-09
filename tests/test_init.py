@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 from homeassistant.const import Platform
 from homeassistant.helpers import device_registry as dr
@@ -17,7 +18,8 @@ from custom_components.here_comes_the_bus import (
     async_setup_entry,
     async_unload_entry,
 )
-from custom_components.here_comes_the_bus.const import DOMAIN
+from custom_components.here_comes_the_bus.const import API_TIMEOUT_SECONDS, DOMAIN
+from custom_components.here_comes_the_bus.data import StudentData
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -56,10 +58,14 @@ async def test_async_setup_entry(hass: HomeAssistant) -> None:
     ):
         mock_coordinator.return_value.async_config_entry_first_refresh = AsyncMock()
         mock_coordinator.return_value.eta_enabled = True
+        mock_coordinator.return_value.data = {}
         mock_get_loaded_integration.return_value = MagicMock()
         result = await async_setup_entry(hass, entry)
         assert result is True
-        mock_client.assert_called_once_with(session=mock_session.return_value)
+        mock_client.assert_called_once_with(
+            session=mock_session.return_value,
+            timeout=aiohttp.ClientTimeout(total=API_TIMEOUT_SECONDS),
+        )
         mock_coordinator.assert_called_once_with(
             hass, entry, client=mock_client.return_value
         )
@@ -98,6 +104,44 @@ async def test_async_setup_entry_removes_disabled_eta_entities(
 
     assert ent_reg.async_get(eta_entity.entity_id) is None
     assert ent_reg.async_get(bus_entity.entity_id) is not None
+
+
+async def test_async_setup_entry_removes_orphaned_mid_entities(
+    hass: HomeAssistant,
+) -> None:
+    """Students without mid-day stops have stale mid entities removed."""
+    entry = MockConfigEntry(domain=DOMAIN, entry_id="mid-prune", data={})
+    entry.add_to_hass(hass)
+    ent_reg = er.async_get(hass)
+    stale_mid = ent_reg.async_get_or_create(
+        "sensor", DOMAIN, "student1_mid_stop_arrival_time", config_entry=entry
+    )
+    active_mid = ent_reg.async_get_or_create(
+        "sensor", DOMAIN, "student2_mid_stop_arrival_time", config_entry=entry
+    )
+    keep_am = ent_reg.async_get_or_create(
+        "sensor", DOMAIN, "student1_am_stop_arrival_time", config_entry=entry
+    )
+    hass.config_entries.async_forward_entry_setups = AsyncMock()
+
+    with (
+        patch(
+            "custom_components.here_comes_the_bus.HCBDataCoordinator"
+        ) as mock_coordinator,
+        patch("custom_components.here_comes_the_bus.async_get_loaded_integration"),
+        patch("custom_components.here_comes_the_bus.HcbSoapClient"),
+    ):
+        mock_coordinator.return_value.async_config_entry_first_refresh = AsyncMock()
+        mock_coordinator.return_value.eta_enabled = True
+        mock_coordinator.return_value.data = {
+            "student1": StudentData("Alice", "student1", has_mid_stops=False),
+            "student2": StudentData("Bob", "student2", has_mid_stops=True),
+        }
+        assert await async_setup_entry(hass, entry) is True
+
+    assert ent_reg.async_get(stale_mid.entity_id) is None
+    assert ent_reg.async_get(active_mid.entity_id) is not None
+    assert ent_reg.async_get(keep_am.entity_id) is not None
 
 
 async def test_async_unload_entry(hass: HomeAssistant) -> None:
@@ -200,6 +244,12 @@ async def test_async_migrate_entry_v1_to_v2(hass: HomeAssistant) -> None:
 
     # Already-migrated entry returns True immediately
     assert await async_migrate_entry(hass, entry) is True
+
+    # Unsupported future version returns False instead of silently proceeding
+    future_entry = MockConfigEntry(
+        domain=DOMAIN, entry_id="future-v", version=CONFIG_ENTRY_VERSION + 1
+    )
+    assert await async_migrate_entry(hass, future_entry) is False
 
 
 async def test_async_migrate_entry_skips_colliding_unique_id(

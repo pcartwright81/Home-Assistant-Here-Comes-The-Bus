@@ -12,7 +12,7 @@ from homeassistant.const import (
     UnitOfTime,
 )
 
-from .const import ETA_ENTITY_KEYS
+from .const import ETA_ENTITY_KEYS, MID_ENTITY_KEYS
 from .entity import HCBEntity
 from .eta import MIN_TRIPS, Estimate
 
@@ -178,9 +178,7 @@ async def async_setup_entry(
         if entry.runtime_data.coordinator.eta_enabled
         or entity_description.key not in ETA_ENTITY_KEYS
         for student in entry.runtime_data.coordinator.data.values()
-        if student.has_mid_stops
-        or entity_description.key
-        not in ("mid_school_arrival_time", "mid_stop_arrival_time")
+        if student.has_mid_stops or entity_description.key not in MID_ENTITY_KEYS
     )
 
 

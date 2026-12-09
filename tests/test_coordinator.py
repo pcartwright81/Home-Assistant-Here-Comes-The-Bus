@@ -7,6 +7,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+from hcb_soap_client import (
+    HcbApiError,
+    HcbConnectionError,
+    HcbParseError,
+    HcbStatusError,
+)
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
@@ -19,8 +25,13 @@ from custom_components.here_comes_the_bus.const import (
     CONF_START_TIME_OFFSET,
     CONF_UPDATE_INTERVAL,
     DOMAIN,
+    MAX_START_TIME_OFFSET,
+    MAX_UPDATE_INTERVAL,
+    MIN_START_TIME_OFFSET,
+    MIN_UPDATE_INTERVAL,
 )
 from custom_components.here_comes_the_bus.coordinator import (
+    IDLE_UPDATE_INTERVAL,
     HCBDataCoordinator,
     TimeOfDay,
 )
@@ -1343,7 +1354,18 @@ async def test_async_update_data_avoids_torn_snapshot_and_preserves_valid_stop(
     coordinator._update_eta_stop(student, [valid_stop])
     assert "am" in student.eta_stops
     coordinator._update_eta_stop(student, [bad_coords_stop])
-    assert student.eta_stops["am"].stop_id == "stop1"
+    assert "am" not in student.eta_stops
+    coordinator._update_eta_stop(student, [valid_stop])
+    blank_id_stop = MagicMock(
+        stop_type="Stop",
+        time_of_day_id=TimeOfDay.AM,
+        latitude=35.0,
+        longitude=-80.0,
+        stop_id="   ",
+        start_time=time(7, 0),
+    )
+    coordinator._update_eta_stop(student, [blank_id_stop])
+    assert "am" not in student.eta_stops
 
 
 async def test_async_update_data_raises_update_failed_when_all_moving_fail(
@@ -1421,3 +1443,320 @@ async def test_disabled_estimates_skip_history_and_keep_reported_data(
     assert result["student1"].eta_estimate is None
     assert coordinator.eta._journeys == {}
     assert coordinator.eta_history is None
+
+
+def test_period_name_deterministic(hass: HomeAssistant) -> None:
+    """Test deterministic AM, MID, and PM period name resolution."""
+    coordinator = HCBDataCoordinator(hass, _make_entry())
+    assert coordinator._period_name(time(7, 0)) == "am"
+    assert coordinator._period_name(time(11, 30)) == "mid"
+    assert coordinator._period_name(time(15, 0)) == "pm"
+
+
+def test_clamped_update_interval_and_start_time_offset(hass: HomeAssistant) -> None:
+    """Out-of-range, bool, and non-numeric interval/offset values are clamped safely."""
+    low = HCBDataCoordinator(
+        hass,
+        _make_entry(
+            data={CONF_UPDATE_INTERVAL: 1, CONF_START_TIME_OFFSET: -999},
+            options={CONF_UPDATE_INTERVAL: True},
+        ),
+    )
+    assert low.update_interval == timedelta(seconds=MIN_UPDATE_INTERVAL)
+    assert low._start_time_offset == MIN_START_TIME_OFFSET
+
+    high = HCBDataCoordinator(
+        hass,
+        _make_entry(options={CONF_UPDATE_INTERVAL: 99999, CONF_START_TIME_OFFSET: 999}),
+    )
+    assert high.update_interval == timedelta(seconds=MAX_UPDATE_INTERVAL)
+    assert high._start_time_offset == MAX_START_TIME_OFFSET
+
+
+def test_update_stops_handles_none_start_time(hass: HomeAssistant) -> None:
+    """Missing StudentStop.start_time raises ValueError rather than TypeError."""
+    coordinator = HCBDataCoordinator(hass, _make_entry())
+    student = StudentData("Alice", "student1")
+    mixed_stops = (
+        MagicMock(
+            stop_type="School",
+            time_of_day_id=TimeOfDay.AM.lower(),
+            start_time=None,
+            arrival_time=None,
+            latitude=None,
+            longitude=None,
+        ),
+        MagicMock(
+            stop_type="Stop",
+            time_of_day_id=TimeOfDay.AM.lower(),
+            start_time=time(7, 30),
+            arrival_time=None,
+            latitude=LATITUDE,
+            longitude=LONGITUDE,
+            stop_id="stop1",
+        ),
+    )
+    coordinator._update_stops(student, mixed_stops)
+    assert student.schedules["am"].start_time == time(7, 0)
+    assert student.schedules["am"].end_time == time(8, 0)
+
+    all_none = (
+        MagicMock(
+            stop_type="Stop",
+            time_of_day_id=TimeOfDay.AM,
+            start_time=None,
+            arrival_time=None,
+            latitude=LATITUDE,
+            longitude=LONGITUDE,
+            stop_id="stop1",
+        ),
+    )
+    with pytest.raises(ValueError, match="No valid stop start times"):
+        coordinator._update_stops(student, all_none)
+
+
+def test_localize_log_time_uses_local_ha_timezone(hass: HomeAssistant) -> None:
+    """Naive log_time uses HA local timezone and ignores Synovia's server offset."""
+    coordinator = HCBDataCoordinator(hass, _make_entry())
+    naive = datetime(2026, 9, 2, 7, 15)  # noqa: DTZ001
+    vehicle = MagicMock(
+        address="123 Main St",
+        display_on_map=True,
+        heading="N",
+        ignition=True,
+        latent=False,
+        latitude=LATITUDE,
+        longitude=LONGITUDE,
+        log_time=naive,
+        time_zone_offset=-1,
+        message_code=1,
+        speed=SPEED,
+    )
+    vehicle.configure_mock(name="Bus 1")
+    student = StudentData("Alice", "student1")
+    coordinator._update_vehicle_location(student, vehicle)
+    assert student.telemetry.log_time == naive.replace(
+        tzinfo=dt_util.get_default_time_zone()
+    )
+
+
+async def test_setup_classifies_auth_and_connectivity_errors(
+    hass: HomeAssistant,
+) -> None:
+    """Status/value errors trigger reauth; parse/fault/net errors raise UpdateFailed."""
+    for auth_exc in (
+        HcbStatusError("invalid login", api_status_code="1"),
+        ValueError("invalid xml"),
+    ):
+        entry = _make_entry()
+        entry.runtime_data.client.get_school_id = AsyncMock(side_effect=auth_exc)
+        coordinator = HCBDataCoordinator(hass, entry)
+        with pytest.raises(ConfigEntryAuthFailed):
+            await coordinator._async_setup()
+
+    for transient_exc in (
+        HcbStatusError("soap fault", api_status_code=None),
+        HcbParseError("maintenance html"),
+        HcbApiError("generic api error"),
+        HcbConnectionError("timeout", error_kind="timeout"),
+    ):
+        entry = _make_entry()
+        entry.runtime_data.client.get_school_id = AsyncMock(side_effect=transient_exc)
+        coordinator = HCBDataCoordinator(hass, entry)
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_setup()
+
+
+def test_register_time_of_day_ids_prefers_exact_match(hass: HomeAssistant) -> None:
+    """Exact period names win over suffix matches and blank IDs are ignored."""
+    coordinator = HCBDataCoordinator(hass, _make_entry())
+    exact_am = MagicMock(id="exact-am-id")
+    exact_am.name = "AM"
+    suffix_am = MagicMock(id="suffix-am-id")
+    suffix_am.name = "LookupItem_AM"
+    ignored = MagicMock(id="")
+    ignored.name = "Unknown"
+    coordinator._register_time_of_day_ids((exact_am, suffix_am, ignored))
+    assert coordinator._period_to_tod_id["am"] == "exact-am-id"
+    assert coordinator._resolve_period_for_tod("suffix-am-id") == "am"
+
+
+async def test_daily_schedule_refresh_and_idle_backoff(
+    hass: HomeAssistant,
+) -> None:
+    """District TimeOfDay IDs, daily schedule refresh, retry backoff, and idle work."""
+    custom_am, custom_mid, custom_pm = "custom-am-id", "custom-mid-id", "custom-pm-id"
+    entry = _make_entry(options={CONF_ARRIVAL_ESTIMATES: False})
+    client = entry.runtime_data.client
+    client.get_school_id = AsyncMock(return_value="school_id")
+    tods = []
+    for tod_id, name in (
+        (custom_am, "AM"),
+        ("suffix-am-id", "LookupItem_AM"),
+        (custom_mid, "MID"),
+        (custom_pm, "PM"),
+    ):
+        tod = MagicMock(id=tod_id)
+        tod.name = name
+        tods.append(tod)
+    bad_tod = MagicMock(id=None)
+    bad_tod.name = "Broken"
+    parent = MagicMock(
+        account_id="parent_id",
+        students=[MagicMock(first_name="Alice", student_id="student1")],
+        times=(*tods, bad_tod),
+    )
+    client.get_parent_info = AsyncMock(return_value=parent)
+
+    am_stops = (
+        MagicMock(
+            stop_type="Stop",
+            time_of_day_id=custom_am,
+            start_time=time(7, 30),
+            arrival_time=time(7, 32),
+            latitude=LATITUDE,
+            longitude=LONGITUDE,
+            stop_id="am1",
+        ),
+    )
+    pm_stops = (
+        MagicMock(
+            stop_type="Stop",
+            time_of_day_id=custom_pm,
+            start_time=time(15, 30),
+            arrival_time=None,
+            latitude=LATITUDE,
+            longitude=LONGITUDE,
+            stop_id="pm1",
+        ),
+    )
+    by_tod = {custom_am: am_stops, custom_pm: pm_stops}
+    client.get_stop_info = AsyncMock(
+        side_effect=lambda _s, _p, _sid, tid: MagicMock(
+            vehicle_location=None, student_stops=by_tod.get(tid, ())
+        )
+    )
+    coordinator = HCBDataCoordinator(hass, entry)
+
+    day1_early = datetime(2026, 9, 2, 6, 0, tzinfo=UTC)
+    with patch(
+        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        return_value=day1_early,
+    ):
+        await coordinator.async_config_entry_first_refresh()
+    assert coordinator.update_interval == IDLE_UPDATE_INTERVAL
+
+    with patch(
+        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        return_value=datetime(2026, 9, 2, 6, 55, tzinfo=UTC),
+    ):
+        await coordinator._async_update_data()
+    assert coordinator.update_interval == timedelta(minutes=5)
+
+    # Failed day rollover keeps cached schedule intact and backs off retries
+    day2_evening = datetime(2026, 9, 3, 20, 0, tzinfo=UTC)
+    client.get_parent_info = AsyncMock(
+        side_effect=HcbConnectionError("offline", error_kind="network")
+    )
+    with patch(
+        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        return_value=day2_evening,
+    ):
+        updated = await coordinator._async_update_data()
+    assert updated["student1"].schedules["am"].stop_arrival_time == time(7, 32)
+    assert client.get_parent_info.await_count == 1
+
+    with patch(
+        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        return_value=day2_evening + timedelta(minutes=1),
+    ):
+        await coordinator._async_update_data()
+    assert client.get_parent_info.await_count == 1
+
+    # Subsequent rollover in active window reloads schedules without double poll
+    day3_morning = datetime(2026, 9, 4, 7, 15, tzinfo=UTC)
+    client.get_parent_info = AsyncMock(return_value=parent)
+    client.get_stop_info.reset_mock()
+    with patch(
+        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        return_value=day3_morning,
+    ):
+        refreshed = await coordinator._async_update_data()
+    assert refreshed["student1"].schedules["am"].stop_arrival_time == time(7, 32)
+    assert client.get_stop_info.await_count == TIME_OF_DAY_COUNT
+    assert coordinator.update_interval == coordinator._base_update_interval
+
+
+async def test_redact_id_and_reload_on_student_shape_change(
+    hass: HomeAssistant,
+) -> None:
+    """Short/long IDs redact safely and student shape changes trigger entry reload."""
+    from custom_components.here_comes_the_bus.coordinator import (  # noqa: PLC0415
+        _redact_id,
+    )
+
+    assert _redact_id("abc") == "***"
+    assert _redact_id("student1234") == "...1234"
+
+    entry = _make_entry(options={CONF_ARRIVAL_ESTIMATES: False})
+    client = entry.runtime_data.client
+    client.get_school_id = AsyncMock(return_value="school_id")
+    am_tod = MagicMock(id=TimeOfDay.AM)
+    am_tod.name = "AM"
+    client.get_parent_info = AsyncMock(
+        return_value=MagicMock(
+            account_id="parent_id",
+            students=[MagicMock(first_name="Alice", student_id="student1")],
+            times=(am_tod,),
+        )
+    )
+    client.get_stop_info = AsyncMock(
+        return_value=MagicMock(vehicle_location=None, student_stops=STUDENT_STOPS)
+    )
+    coordinator = HCBDataCoordinator(hass, entry)
+    with patch(
+        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        return_value=datetime(2026, 9, 2, 6, 0, tzinfo=UTC),
+    ):
+        await coordinator.async_config_entry_first_refresh()
+
+    # Day 2 adds a second student -> triggers async_reload for the config entry
+    client.get_parent_info = AsyncMock(
+        return_value=MagicMock(
+            account_id="parent_id",
+            students=[
+                MagicMock(first_name="Alice", student_id="student1"),
+                MagicMock(first_name="Bob", student_id="student2"),
+            ],
+            times=(am_tod,),
+        )
+    )
+    with (
+        patch(
+            "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+            return_value=datetime(2026, 9, 3, 6, 0, tzinfo=UTC),
+        ),
+        patch.object(
+            hass.config_entries, "async_schedule_reload"
+        ) as mock_schedule_reload,
+    ):
+        refreshed = await coordinator._async_update_data()
+    mock_schedule_reload.assert_called_once_with(entry.entry_id)
+    assert set(refreshed) == {"student1", "student2"}
+
+    # Empty AM stops mark the period inactive so default AM windows are not polled
+    client.get_stop_info = AsyncMock(
+        return_value=MagicMock(vehicle_location=None, student_stops=[])
+    )
+    coordinator2 = HCBDataCoordinator(
+        hass, _make_entry(options={CONF_ARRIVAL_ESTIMATES: False})
+    )
+    coordinator2._client = client
+    with patch(
+        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        return_value=datetime(2026, 9, 2, 7, 0, tzinfo=UTC),
+    ):
+        await coordinator2.async_config_entry_first_refresh()
+    student = coordinator2.data["student1"]
+    assert student.schedules["am"].has_stops is False
+    assert coordinator2._active_period(student, time(7, 0)) is None

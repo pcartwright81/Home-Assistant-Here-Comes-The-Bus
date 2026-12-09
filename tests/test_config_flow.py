@@ -5,6 +5,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+from hcb_soap_client import (
+    HcbApiError,
+    HcbConnectionError,
+    HcbParseError,
+    HcbStatusError,
+)
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from pytest_homeassistant.common import MockConfigEntry
@@ -150,12 +156,27 @@ async def test_credentials(hass: HomeAssistant) -> None:
         with pytest.raises(InvalidAuthError):
             await handler.test_credentials(user_input)
 
-        # Network error on get_parent_info raises CannotConnectError
-        mock_client.return_value.get_parent_info = AsyncMock(
-            side_effect=aiohttp.ClientError("network down")
-        )
-        with pytest.raises(CannotConnectError):
-            await handler.test_credentials(user_input)
+        # Non-zero API status or invalid input raise InvalidAuthError
+        for auth_exc in (
+            HcbStatusError("bad login", api_status_code="1"),
+            ValueError("invalid xml char"),
+        ):
+            mock_client.return_value.get_parent_info = AsyncMock(side_effect=auth_exc)
+            with pytest.raises(InvalidAuthError):
+                await handler.test_credentials(user_input)
+
+        # SOAP Fault (no api_status_code), parse error, generic HcbApiError, and
+        # transport errors raise CannotConnectError
+        for conn_exc in (
+            HcbStatusError("soap fault", api_status_code=None),
+            HcbParseError("html maintenance page"),
+            HcbApiError("generic api error"),
+            HcbConnectionError("network error", error_kind="network"),
+            aiohttp.ClientError("network down"),
+        ):
+            mock_client.return_value.get_parent_info = AsyncMock(side_effect=conn_exc)
+            with pytest.raises(CannotConnectError):
+                await handler.test_credentials(user_input)
 
         # Empty school_id raises InvalidAuthError
         mock_client.return_value.get_school_id = AsyncMock(return_value="")
@@ -241,6 +262,38 @@ async def test_reauth_flow(hass: HomeAssistant) -> None:
         assert entry.data[CONF_PASSWORD] == "new_password"
 
 
+async def test_reauth_flow_legacy_entry_backfills_unique_id(
+    hass: HomeAssistant,
+) -> None:
+    """Legacy entries without a unique_id can reauth and get unique_id backfilled."""
+    legacy_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=MOCK_USER_INPUT,
+        unique_id=None,
+    )
+    legacy_entry.add_to_hass(hass)
+    flow = await legacy_entry.start_reauth_flow(hass)
+    reauth_input = {
+        CONF_SCHOOL_CODE: "test_school_code",
+        CONF_USERNAME: "updated_user",
+        CONF_PASSWORD: "updated_password",
+    }
+    with (
+        patch(
+            "custom_components.here_comes_the_bus.config_flow.HCBConfigFlowHandler.test_credentials",
+            return_value="legacy_acct",
+        ),
+        patch.object(hass.config_entries, "async_reload", new=AsyncMock()),
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            flow["flow_id"], user_input=reauth_input
+        )
+    assert result["type"] == data_entry_flow.FlowResultType.ABORT
+    assert result["reason"] == "reauth_successful"
+    assert legacy_entry.unique_id == "test_school_code_legacy_acct"
+    assert legacy_entry.data[CONF_USERNAME] == "updated_user"
+
+
 async def test_inferred_stop_options(hass: HomeAssistant) -> None:
     """Inference is opt-in and can be enabled through an existing entry's options."""
     entry = MockConfigEntry(domain=DOMAIN, data=MOCK_USER_INPUT)
@@ -284,11 +337,16 @@ async def test_start_time_offset_and_update_interval_options(
 
 
 async def test_per_student_direction_options(hass: HomeAssistant) -> None:
-    """Changing one child's direction preserves other children and global options."""
+    """Changing one child's direction preserves other children, mid, and global opts."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         data=MOCK_USER_INPUT,
-        options={CONF_DIRECTIONS: {"other": {"am": "N", "pm": "S"}}},
+        options={
+            CONF_DIRECTIONS: {
+                "other": {"am": "N", "pm": "S"},
+                "s": {"mid": "NE"},
+            }
+        },
     )
     entry.add_to_hass(hass)
     entry.runtime_data = MagicMock(
@@ -316,7 +374,7 @@ async def test_per_student_direction_options(hass: HomeAssistant) -> None:
     )
     assert entry.options[CONF_DIRECTIONS] == {
         "other": {"am": "N", "pm": "S"},
-        "s": {"am": "E", "pm": "W"},
+        "s": {"mid": "NE", "am": "E", "pm": "W"},
     }
     assert entry.options[CONF_INFER_STOP]
 

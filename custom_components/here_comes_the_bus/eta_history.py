@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from bisect import bisect_right
 from calendar import SATURDAY
+from collections import defaultdict
 from contextlib import suppress
 from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING
@@ -42,6 +44,18 @@ type HistoryKey = tuple[
 ]
 
 
+_REF_DATE = date(2000, 1, 1)
+
+
+def _pad_window(start: time, end: time) -> tuple[time, time]:
+    """Expand a local query window to keep boundary fixes within MAX_AGE/MAX_GAP."""
+    day_min = datetime.combine(_REF_DATE, time.min)
+    day_max = datetime.combine(_REF_DATE, time(23, 59, 59))
+    padded_start = max(day_min, datetime.combine(_REF_DATE, start) - MAX_AGE).time()
+    padded_end = min(day_max, datetime.combine(_REF_DATE, end) + MAX_GAP).time()
+    return padded_start, padded_end
+
+
 class History:
     """Cache reconstructed routes until the next local day or stop change."""
 
@@ -50,8 +64,10 @@ class History:
         self.hass = hass
         self.entry_id = entry_id
         self.cache: dict[HistoryKey, list[Trip]] = {}
+        self._fallback: dict[HistoryKey, list[Trip]] = {}
         self.day: date | None = None
         self.retry_after: dict[HistoryKey, datetime] = {}
+        self._inflight: dict[HistoryKey, asyncio.Lock] = {}
         self.archive = Archive(hass, entry_id)
 
     async def async_trips(
@@ -65,7 +81,9 @@ class History:
         """Resolve renamed entities through the registry and load bounded history."""
         if self.day != now.date():
             self.cache.clear()
+            self._fallback.clear()
             self.retry_after.clear()
+            self._inflight.clear()
             self.day = now.date()
         entity_id = self._entity_id("device_tracker", student, "location")
         if entity_id is None:
@@ -78,9 +96,6 @@ class History:
         archived = self.archive.trips(saved_key, now, stop=stop, direction=direction)
         if "recorder" not in self.hass.config.components:
             return archived
-        # Recorder installs its database dependencies when it starts.
-        from homeassistant.components.recorder import get_instance  # noqa: PLC0415
-        from sqlalchemy.exc import SQLAlchemyError  # noqa: PLC0415
 
         log_id = self._entity_id("sensor", student, "log_time")
         speed_id = self._entity_id("sensor", student, "speed")
@@ -94,9 +109,34 @@ class History:
             speed_id,
             arrival_id,
         )
+        if key in self.cache:
+            return self.cache[key]
         if now < self.retry_after.get(key, now):
-            return archived
-        if key not in self.cache:
+            return self._fallback.get(key, archived)
+        return await self._async_load_cached(
+            key, saved_key, archived, stop, now, direction
+        )
+
+    async def _async_load_cached(  # noqa: PLR0913, PLR0917
+        self,
+        key: HistoryKey,
+        saved_key: str,
+        archived: list[Trip],
+        stop: Stop,
+        now: datetime,
+        direction: float | None,
+    ) -> list[Trip]:
+        """Populate the per-key history cache under a singleflight lock."""
+        from homeassistant.components.recorder import get_instance  # noqa: PLC0415
+        from sqlalchemy.exc import SQLAlchemyError  # noqa: PLC0415
+
+        entity_id, _period, _stop, log_id, _dir, speed_id, arrival_id = key
+        lock = self._inflight.setdefault(key, asyncio.Lock())
+        async with lock:
+            if key in self.cache:
+                return self.cache[key]
+            if now < self.retry_after.get(key, now):
+                return self._fallback.get(key, archived)
             known_days = {trip.arrival.date() for trip in archived}
             try:
                 learned = await get_instance(self.hass).async_add_executor_job(
@@ -110,12 +150,9 @@ class History:
                     arrival_id,
                     known_days,
                 )
-                await self.archive.async_merge(saved_key, learned, now)
-                self.cache[key] = self.archive.trips(
-                    saved_key, now, stop=stop, direction=direction
-                )
             except SQLAlchemyError, OSError, HomeAssistantError:
-                self.retry_after[key] = now + timedelta(minutes=15)
+                if self.day == now.date():
+                    self.retry_after[key] = now + timedelta(minutes=15)
                 LOGGER.warning(
                     "Unable to refresh bus ETA history; using available archived trips",
                     exc_info=True,
@@ -123,11 +160,30 @@ class History:
                 return self.archive.trips(
                     saved_key, now, stop=stop, direction=direction
                 )
+            try:
+                await self.archive.async_merge(saved_key, learned, now)
+                trips = self.archive.trips(
+                    saved_key, now, stop=stop, direction=direction
+                )
+            except OSError, HomeAssistantError:
+                fallback = [*learned, *archived]
+                if self.day == now.date():
+                    self.retry_after[key] = now + timedelta(minutes=15)
+                    self._fallback[key] = fallback
+                LOGGER.warning(
+                    "Unable to persist bus ETA archive; using reconstructed trips",
+                    exc_info=True,
+                )
+                return fallback
+            if self.day != now.date():
+                return trips
+            self._fallback.pop(key, None)
+            self.cache[key] = trips
             # A changed stop must never reuse the previous destination's model.
             for old in list(self.cache):
                 if old[:2] == key[:2] and old != key:
                     del self.cache[old]
-        return self.cache[key]
+            return trips
 
     def _entity_id(self, domain: str, student: StudentData, key: str) -> str | None:
         """Resolve this entry's entity using student_id, falling back to legacy IDs."""
@@ -142,19 +198,18 @@ class History:
                 return entity_id
         return None
 
-    async def async_remember(  # noqa: PLR0913, PLR0917
+    async def async_remember(
         self,
         student: StudentData,
         period: str,
         stop: Stop,
         now: datetime,
         trip: Trip,
-        direction: float | None = None,
     ) -> None:
         """Archive live completion without adding today's outcome to today's model."""
         try:
             await self.archive.async_merge(
-                archive_key(student.student_id, period, stop, direction), [trip], now
+                archive_key(student.student_id, period, stop), [trip], now
             )
         except OSError, HomeAssistantError:
             LOGGER.warning("Unable to save bus ETA trip", exc_info=True)
@@ -170,20 +225,38 @@ class History:
         arrival_id: str | None = None,
         known_days: set[date] | None = None,
     ) -> list[Trip]:
-        """Load each missing completed weekday window from Recorder."""
+        """Load missing completed weekday windows in a single batched Recorder query."""
         local_tz = dt_util.get_default_time_zone()
         skip_days = known_days or set()
+        target_days = [
+            day
+            for offset in range(1, HISTORY_DAYS + 1)
+            if (day := now.date() - timedelta(days=offset)).weekday() < SATURDAY
+            and day not in skip_days
+        ]
+        if not target_days:
+            return []
+        padded_start, padded_end = _pad_window(stop.start, stop.end)
+        span_start = dt_util.as_utc(
+            datetime.combine(min(target_days), padded_start, local_tz)
+        )
+        span_end = dt_util.as_utc(
+            datetime.combine(max(target_days), padded_end, local_tz)
+        )
+        by_day = self._span_data_by_day(
+            entity_id,
+            span_start,
+            span_end,
+            set(target_days),
+            stop,
+            log_id,
+            speed_id,
+            arrival_id,
+        )
         trips: list[Trip] = []
-        for offset in range(1, HISTORY_DAYS + 1):
-            day = now.date() - timedelta(days=offset)
-            if day.weekday() >= SATURDAY or day in skip_days:
-                continue
+        for day in target_days:
+            points, arrival_states = by_day.get(day, ([], []))
             local_start = datetime.combine(day, stop.start, local_tz)
-            start = dt_util.as_utc(local_start)
-            end = dt_util.as_utc(datetime.combine(day, stop.end, local_tz))
-            points, arrival_states = self._day_data(
-                entity_id, start, end, log_id, speed_id, arrival_id
-            )
             trip = None
             if arrival_states:
                 arrival = reported_arrival(arrival_states, local_start)
@@ -197,16 +270,18 @@ class History:
                 break
         return trips
 
-    def _day_data(  # noqa: PLR0913, PLR0917
+    def _span_data_by_day(  # noqa: PLR0913, PLR0917
         self,
         entity_id: str,
         start: datetime,
         end: datetime,
+        target_days: set[date],
+        stop: Stop,
         log_id: str | None,
         speed_id: str | None,
         arrival_id: str | None,
-    ) -> tuple[list[Point], list[State]]:
-        """Query one service window at once and materialize bounded points."""
+    ) -> dict[date, tuple[list[Point], list[State]]]:
+        """Query the full missing span once and bucket states by local service day."""
         from homeassistant.components.recorder.history import (  # noqa: PLC0415
             get_significant_states,
         )
@@ -224,20 +299,47 @@ class History:
             minimal_response=False,
             no_attributes=False,
         )
-        locations = states.get(entity_id, [])
-        speeds = states.get(speed_id, []) if speed_id else []
-        logs = states.get(log_id, []) if log_id else []
-        has_modern_attrs = any(
-            "eta_log_time" in state.attributes for state in locations
+        padded_start, padded_end = _pad_window(stop.start, stop.end)
+
+        def bucket_by_day(
+            items: list[State], *, use_last_changed: bool = False
+        ) -> dict[date, list[State]]:
+            grouped: dict[date, list[State]] = defaultdict(list)
+            for item in items:
+                local_dt = dt_util.as_local(
+                    item.last_changed if use_last_changed else item.last_updated
+                )
+                day = local_dt.date()
+                if day in target_days and padded_start <= local_dt.time() <= padded_end:
+                    grouped[day].append(item)
+            return grouped
+
+        locations_by_day = bucket_by_day(states.get(entity_id, []))
+        logs_by_day = bucket_by_day(states.get(log_id, [])) if log_id else {}
+        speeds_by_day = bucket_by_day(states.get(speed_id, [])) if speed_id else {}
+        arrivals_by_day = (
+            bucket_by_day(states.get(arrival_id, []), use_last_changed=True)
+            if arrival_id
+            else {}
         )
-        source = (
-            locations
-            if has_modern_attrs or not (log_id and logs)
-            else align_legacy_fixes(locations, logs, speeds)
-        )
-        points = list(recorder_points(source))
-        arrival_states = states.get(arrival_id, []) if arrival_id else []
-        return points, arrival_states
+        result: dict[date, tuple[list[Point], list[State]]] = {}
+        for day in target_days:
+            locations = locations_by_day.get(day, [])
+            arrivals = arrivals_by_day.get(day, [])
+            if not locations and not arrivals:
+                continue
+            logs = logs_by_day.get(day, [])
+            speeds = speeds_by_day.get(day, [])
+            has_modern_attrs = any(
+                "eta_log_time" in state.attributes for state in locations
+            )
+            source = (
+                locations
+                if has_modern_attrs or not (log_id and logs)
+                else align_legacy_fixes(locations, logs, speeds)
+            )
+            result[day] = (list(recorder_points(source)), arrivals)
+        return result
 
 
 def reported_arrival(states: list[State], day: datetime) -> datetime | None:
