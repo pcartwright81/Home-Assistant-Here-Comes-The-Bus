@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from itertools import pairwise
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
@@ -67,7 +67,15 @@ def _decode_speed(raw: object) -> float | None:
     return float(raw)
 
 
-def encode_trip(trip: Trip) -> dict:
+def _decode_coordinate(raw: object) -> float:
+    """Validate a coordinate value, rejecting booleans."""
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        msg = "Invalid archived coordinate"
+        raise TypeError(msg)
+    return float(raw)
+
+
+def encode_trip(trip: Trip) -> dict[str, Any]:
     """Serialize only the bounded route and its arrival provenance."""
     return {
         "arrival": trip.arrival.isoformat(),
@@ -80,7 +88,7 @@ def encode_trip(trip: Trip) -> dict:
     }
 
 
-def decode_trip(value: dict) -> Trip:
+def decode_trip(value: dict[str, Any]) -> Trip:
     """Validate persisted data before using it for predictions."""
     arrival = dt_util.parse_datetime(value["arrival"])
     if any(
@@ -91,8 +99,8 @@ def decode_trip(value: dict) -> Trip:
     points = tuple(
         Point(
             dt_util.parse_datetime(row[0]),
-            float(row[1]),
-            float(row[2]),
+            _decode_coordinate(row[1]),
+            _decode_coordinate(row[2]),
             _decode_speed(row[3]),
             row[4] if len(row) == POINT_FIELDS and isinstance(row[4], str) else None,
         )
@@ -138,6 +146,39 @@ def trip_quality(trip: Trip) -> tuple[datetime, int, int]:
         -len(trip.points),
         -sum(point.street is not None for point in trip.points),
     )
+
+
+def _deduplicate_by_day(
+    trips: list[Trip],
+    *,
+    min_day: date | None = None,
+    max_day: date | None = None,
+) -> list[Trip]:
+    """Retain one highest-quality trip per service day, capped at ARCHIVE_TRIPS."""
+    by_day: dict[date, Trip] = {}
+    for trip in trips:
+        day = trip.arrival.date()
+        if (min_day is not None and day < min_day) or (
+            max_day is not None and day > max_day
+        ):
+            continue
+        previous = by_day.get(day)
+        if (
+            previous is None
+            or (
+                trip.source == "reported_arrival"
+                and previous.source != "reported_arrival"
+            )
+            or (
+                trip.source == previous.source
+                and trip.arrival == previous.arrival
+                and trip_quality(trip) < trip_quality(previous)
+            )
+        ):
+            by_day[day] = trip
+    return sorted(by_day.values(), key=lambda t: t.arrival, reverse=True)[
+        :ARCHIVE_TRIPS
+    ]
 
 
 def _normalize_archive_key(raw_key: str) -> str | None:
@@ -190,6 +231,9 @@ class Archive:
                     LOGGER.warning("Ignoring malformed bus ETA archive record")
             if decoded:
                 self.records.setdefault(key, []).extend(decoded)
+        self.records = {
+            key: _deduplicate_by_day(trips) for key, trips in self.records.items()
+        }
         self.loaded = True
 
     def trips(
@@ -228,35 +272,15 @@ class Archive:
                 for old in list(records):
                     if old != key and json.loads(old)[:2] == scope:
                         del records[old]
-            by_day = {}
-            for trip in [*records.get(key, []), *trips]:
-                day = trip.arrival.date()
-                if now.date() - timedelta(days=ARCHIVE_DAYS) <= day <= now.date():
-                    previous = by_day.get(day)
-                    if (
-                        previous is None
-                        or (
-                            trip.source == "reported_arrival"
-                            and previous.source != "reported_arrival"
-                        )
-                        or (
-                            trip.source == previous.source
-                            and trip.arrival == previous.arrival
-                            and trip_quality(trip) < trip_quality(previous)
-                        )
-                    ):
-                        by_day[day] = trip
-            records[key] = sorted(
-                by_day.values(), key=lambda t: t.arrival, reverse=True
-            )[:ARCHIVE_TRIPS]
+            min_day = now.date() - timedelta(days=ARCHIVE_DAYS)
+            max_day = now.date()
+            records[key] = _deduplicate_by_day(
+                [*records.get(key, []), *trips],
+                min_day=min_day,
+                max_day=max_day,
+            )
             records = {
-                k: [
-                    t
-                    for t in ts
-                    if now.date() - timedelta(days=ARCHIVE_DAYS)
-                    <= t.arrival.date()
-                    <= now.date()
-                ]
+                k: [t for t in ts if min_day <= t.arrival.date() <= max_day]
                 for k, ts in records.items()
             }
             records = {k: ts for k, ts in records.items() if ts}

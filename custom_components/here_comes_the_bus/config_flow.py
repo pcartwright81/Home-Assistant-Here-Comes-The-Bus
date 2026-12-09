@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -16,12 +17,14 @@ from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import (
+    API_TIMEOUT_SECONDS,
     CONF_DIRECTIONS,
     CONF_SCHOOL_CODE,
     CONF_START_TIME_OFFSET,
     CONF_UPDATE_INTERVAL,
     DEFAULT_ETA_OPTIONS,
     DEFAULT_START_TIME_OFFSET,
+    DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
     HERE_COMES_THE_BUS,
     LOGGER,
@@ -60,6 +63,10 @@ TITLE = HERE_COMES_THE_BUS
 PASSWORD_SELECTOR = selector.TextSelector(
     selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
 )
+UPDATE_INTERVAL_VALIDATOR = vol.All(
+    vol.Coerce(int),
+    vol.Range(min=MIN_UPDATE_INTERVAL, max=MAX_UPDATE_INTERVAL),
+)
 START_TIME_OFFSET_VALIDATOR = vol.All(
     vol.Coerce(int),
     vol.Range(min=MIN_START_TIME_OFFSET, max=MAX_START_TIME_OFFSET),
@@ -69,10 +76,9 @@ DATA_SCHEMA = vol.Schema(
         vol.Required(CONF_USERNAME): selector.TextSelector(),
         vol.Required(CONF_PASSWORD): PASSWORD_SELECTOR,
         vol.Required(CONF_SCHOOL_CODE): selector.TextSelector(),
-        vol.Optional(CONF_UPDATE_INTERVAL, default=20): vol.All(
-            vol.Coerce(int),
-            vol.Range(min=MIN_UPDATE_INTERVAL, max=MAX_UPDATE_INTERVAL),
-        ),
+        vol.Optional(
+            CONF_UPDATE_INTERVAL, default=DEFAULT_UPDATE_INTERVAL
+        ): UPDATE_INTERVAL_VALIDATOR,
         vol.Optional(
             CONF_START_TIME_OFFSET, default=DEFAULT_START_TIME_OFFSET
         ): START_TIME_OFFSET_VALIDATOR,
@@ -144,11 +150,14 @@ class HCBConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             updated = {
+                CONF_SCHOOL_CODE: user_input[CONF_SCHOOL_CODE].strip(),
                 CONF_USERNAME: user_input[CONF_USERNAME].strip(),
                 CONF_PASSWORD: user_input[CONF_PASSWORD],
             }
             try:
-                await self.test_credentials({**reauth_entry.data, **updated})
+                account_id = await self.test_credentials(
+                    {**reauth_entry.data, **updated}
+                )
             except CannotConnectError:
                 errors["base"] = "cannot_connect"
             except InvalidAuthError:
@@ -157,6 +166,10 @@ class HCBConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 LOGGER.exception("Unexpected exception during reauth")
                 errors["base"] = "unknown"
             else:
+                await self.async_set_unique_id(
+                    f"{updated[CONF_SCHOOL_CODE].lower()}_{account_id}"
+                )
+                self._abort_if_unique_id_mismatch(reason="wrong_account")
                 return self.async_update_reload_and_abort(
                     reauth_entry, data_updates=updated
                 )
@@ -165,6 +178,10 @@ class HCBConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="reauth_confirm",
             data_schema=vol.Schema(
                 {
+                    vol.Required(
+                        CONF_SCHOOL_CODE,
+                        default=reauth_entry.data.get(CONF_SCHOOL_CODE, ""),
+                    ): selector.TextSelector(),
                     vol.Required(
                         CONF_USERNAME,
                         default=reauth_entry.data.get(CONF_USERNAME, ""),
@@ -182,22 +199,21 @@ class HCBConfigFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         password = user_input[CONF_PASSWORD]
         if not school_code or not username or not password:
             raise InvalidAuthError
-        session = (
-            async_get_clientsession(self.hass) if getattr(self, "hass", None) else None
-        )
-        client = HcbSoapClient(session=session)
+        client = HcbSoapClient(session=async_get_clientsession(self.hass))
         try:
-            school_id = await client.get_school_id(school_code)
+            async with asyncio.timeout(API_TIMEOUT_SECONDS):
+                school_id = await client.get_school_id(school_code)
         except (HcbApiError, aiohttp.ClientError, TimeoutError, OSError) as err:
             raise CannotConnectError from err
         if not school_id:
             raise InvalidAuthError
         try:
-            account_info = await client.get_parent_info(
-                school_id=school_id,
-                username=username,
-                password=password,
-            )
+            async with asyncio.timeout(API_TIMEOUT_SECONDS):
+                account_info = await client.get_parent_info(
+                    school_id=school_id,
+                    username=username,
+                    password=password,
+                )
         except (HcbApiError, aiohttp.ClientError, TimeoutError, OSError) as err:
             raise CannotConnectError from err
         if not account_info or not account_info.account_id:
@@ -229,6 +245,17 @@ class HCBOptionsFlow(config_entries.OptionsFlow):
             ): cv.boolean
             for key, default in DEFAULT_ETA_OPTIONS.items()
         }
+        schema[
+            vol.Optional(
+                CONF_UPDATE_INTERVAL,
+                default=self.config_entry.options.get(
+                    CONF_UPDATE_INTERVAL,
+                    self.config_entry.data.get(
+                        CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL
+                    ),
+                ),
+            )
+        ] = UPDATE_INTERVAL_VALIDATOR
         schema[
             vol.Optional(
                 CONF_START_TIME_OFFSET,

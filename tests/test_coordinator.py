@@ -24,12 +24,27 @@ from custom_components.here_comes_the_bus.coordinator import (
     HCBDataCoordinator,
     TimeOfDay,
 )
-from custom_components.here_comes_the_bus.data import StudentData
+from custom_components.here_comes_the_bus.data import PeriodSchedule, StudentData
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 TIME_OF_DAY_COUNT = 3
+
+
+def _schedules(
+    *,
+    am: tuple[time, time] = (time(6, 0), time(9, 0)),
+    mid: tuple[time, time] = (time(11, 0), time(13, 0)),
+    pm: tuple[time, time] = (time(14, 0), time(16, 0)),
+) -> dict[str, PeriodSchedule]:
+    """Build a schedules mapping for coordinator tests."""
+    return {
+        "am": PeriodSchedule(*am),
+        "mid": PeriodSchedule(*mid),
+        "pm": PeriodSchedule(*pm),
+    }
+
 
 STUDENT_STOPS = [
     MagicMock(
@@ -78,7 +93,7 @@ def _make_entry(
 
 
 async def test_coordinator_init(hass: HomeAssistant) -> None:
-    """Test coordinator initialization."""
+    """Test coordinator initialization reads update_interval from options or data."""
     config_entry = _make_entry(
         data={
             CONF_SCHOOL_CODE: "test_school",
@@ -91,6 +106,13 @@ async def test_coordinator_init(hass: HomeAssistant) -> None:
     assert coordinator.name == DOMAIN
     assert coordinator.update_interval == timedelta(seconds=30)
     assert coordinator.always_update is False
+
+    override_entry = _make_entry(
+        data={CONF_UPDATE_INTERVAL: 30},
+        options={CONF_UPDATE_INTERVAL: 45},
+    )
+    override_coordinator = HCBDataCoordinator(hass, override_entry)
+    assert override_coordinator.update_interval == timedelta(seconds=45)
 
 
 async def test_async_config_entry_first_refresh(hass: HomeAssistant) -> None:
@@ -244,13 +266,12 @@ async def test_async_update_data(hass: HomeAssistant) -> None:
         "student1": StudentData(
             first_name="Alice",
             student_id="student1",
-            am_start_time=time(7, 0),
-            am_end_time=time(8, 0),
             has_mid_stops=True,
-            mid_start_time=time(11, 0),
-            mid_end_time=time(12, 0),
-            pm_start_time=time(15, 0),
-            pm_end_time=time(16, 0),
+            schedules=_schedules(
+                am=(time(7, 0), time(8, 0)),
+                mid=(time(11, 0), time(12, 0)),
+                pm=(time(15, 0), time(16, 0)),
+            ),
         )
     }
     config_entry.runtime_data.client.get_stop_info = AsyncMock(
@@ -268,7 +289,7 @@ async def test_async_update_data(hass: HomeAssistant) -> None:
             ),
         ):
             updated = await coordinator._async_update_data()
-            assert updated["student1"].log_time is not None
+            assert updated["student1"].telemetry.log_time is not None
             coordinator.data = updated
 
 
@@ -293,27 +314,28 @@ def test_update_vehicle_location_with_data(hass: HomeAssistant) -> None:
     )
     vehicle_location.configure_mock(name="Bus 123")
     coordinator._update_vehicle_location(student_data, vehicle_location)
-    assert student_data.address == "123 Main St"
-    assert student_data.bus_name == "Bus 123"
-    assert student_data.display_on_map is True
-    assert student_data.heading == "N"
-    assert student_data.ignition is True
-    assert student_data.latent is False
-    assert student_data.latitude == LATITUDE
-    assert student_data.longitude == LONGITUDE
-    assert student_data.log_time == dt_util.as_local(dt_now)
-    assert student_data.message_code == 1
-    assert student_data.speed == SPEED
+    telemetry = student_data.telemetry
+    assert telemetry.address == "123 Main St"
+    assert telemetry.bus_name == "Bus 123"
+    assert telemetry.display_on_map is True
+    assert telemetry.heading == "N"
+    assert telemetry.ignition is True
+    assert telemetry.latent is False
+    assert telemetry.latitude == LATITUDE
+    assert telemetry.longitude == LONGITUDE
+    assert telemetry.log_time == dt_util.as_local(dt_now)
+    assert telemetry.message_code == 1
+    assert telemetry.speed == SPEED
 
     # Naive log_time receives default HA timezone
     vehicle_location.log_time = datetime(2026, 9, 2, 7, 15)  # noqa: DTZ001
     coordinator._update_vehicle_location(student_data, vehicle_location)
-    assert student_data.log_time.tzinfo == dt_util.get_default_time_zone()
+    assert student_data.telemetry.log_time.tzinfo == dt_util.get_default_time_zone()
 
     # None log_time does not raise AttributeError
     vehicle_location.log_time = None
     coordinator._update_vehicle_location(student_data, vehicle_location)
-    assert student_data.log_time is None
+    assert student_data.telemetry.log_time is None
 
 
 def test_update_vehicle_location_no_data(hass: HomeAssistant) -> None:
@@ -324,17 +346,18 @@ def test_update_vehicle_location_no_data(hass: HomeAssistant) -> None:
     student_data = StudentData(first_name="Alice", student_id="student1")
 
     coordinator._update_vehicle_location(student_data, None)
-    assert student_data.address is None
-    assert student_data.bus_name is None
-    assert student_data.display_on_map is None
-    assert student_data.heading is None
-    assert student_data.ignition is None
-    assert student_data.latent is None
-    assert student_data.latitude is None
-    assert student_data.longitude is None
-    assert student_data.log_time is None
-    assert student_data.message_code is None
-    assert student_data.speed is None
+    telemetry = student_data.telemetry
+    assert telemetry.address is None
+    assert telemetry.bus_name is None
+    assert telemetry.display_on_map is None
+    assert telemetry.heading is None
+    assert telemetry.ignition is None
+    assert telemetry.latent is None
+    assert telemetry.latitude is None
+    assert telemetry.longitude is None
+    assert telemetry.log_time is None
+    assert telemetry.message_code is None
+    assert telemetry.speed is None
 
 
 def test_fix_time(hass: HomeAssistant) -> None:
@@ -372,7 +395,7 @@ def test_get_time_of_day_id(hass: HomeAssistant) -> None:
 
 
 def test_get_start_time(hass: HomeAssistant) -> None:
-    """Test the _get_start_time method."""
+    """Test the _get_start_time method including clamping positive offsets."""
     coordinator = HCBDataCoordinator(
         hass=hass, config_entry=MagicMock(data={"update_interval": 20})
     )
@@ -456,6 +479,9 @@ def test_get_start_time(hass: HomeAssistant) -> None:
         ).time()
     )
 
+    # Large positive offset is clamped so start_time never exceeds end_time (08:00)
+    assert coordinator._get_start_time(stops, delta_minutes=120) == time(8, 0)
+
 
 def test_update_stops_no_stops(hass: HomeAssistant) -> None:
     """Test _update_stops with no stops."""
@@ -464,12 +490,12 @@ def test_update_stops_no_stops(hass: HomeAssistant) -> None:
     )
     student_data = StudentData(first_name="Alice", student_id="student1")
     coordinator._update_stops(student_data, [])
-    assert student_data.am_start_time == time(6, 00)
-    assert student_data.am_end_time == time(9, 00)
-    assert student_data.mid_start_time == time(11, 00)
-    assert student_data.mid_end_time == time(13, 00)
-    assert student_data.pm_start_time == time(14, 00)
-    assert student_data.pm_end_time == time(16, 00)
+    assert student_data.schedules["am"].start_time == time(6, 00)
+    assert student_data.schedules["am"].end_time == time(9, 00)
+    assert student_data.schedules["mid"].start_time == time(11, 00)
+    assert student_data.schedules["mid"].end_time == time(13, 00)
+    assert student_data.schedules["pm"].start_time == time(14, 00)
+    assert student_data.schedules["pm"].end_time == time(16, 00)
 
 
 def test_update_stops_mismatched_time_of_day(hass: HomeAssistant) -> None:
@@ -512,19 +538,19 @@ def test_update_stops_am(hass: HomeAssistant) -> None:
     ]
     coordinator._update_stops(student_data, stops)  # type: ignore This is magic mock
     assert (
-        student_data.am_start_time
+        student_data.schedules["am"].start_time
         == (
             datetime.combine(dt_util.now().date(), time(7, 15)) - timedelta(minutes=30)
         ).time()
     )
     assert (
-        student_data.am_end_time
+        student_data.schedules["am"].end_time
         == (
             datetime.combine(dt_util.now().date(), time(7, 20)) + timedelta(minutes=30)
         ).time()
     )
-    assert student_data.am_school_arrival_time == time(7, 30)
-    assert student_data.am_stop_arrival_time == time(7, 45)
+    assert student_data.schedules["am"].school_arrival_time == time(7, 30)
+    assert student_data.schedules["am"].stop_arrival_time == time(7, 45)
 
 
 def test_update_stops_mid(hass: HomeAssistant) -> None:
@@ -551,19 +577,19 @@ def test_update_stops_mid(hass: HomeAssistant) -> None:
     ]
     coordinator._update_stops(student_data, stops)  # type: ignore This is magic mock
     assert (
-        student_data.mid_start_time
+        student_data.schedules["mid"].start_time
         == (
             datetime.combine(dt_util.now().date(), time(12, 15)) - timedelta(minutes=30)
         ).time()
     )
     assert (
-        student_data.mid_end_time
+        student_data.schedules["mid"].end_time
         == (
             datetime.combine(dt_util.now().date(), time(12, 20)) + timedelta(minutes=30)
         ).time()
     )
-    assert student_data.mid_school_arrival_time == time(12, 30)
-    assert student_data.mid_stop_arrival_time == time(12, 45)
+    assert student_data.schedules["mid"].school_arrival_time == time(12, 30)
+    assert student_data.schedules["mid"].stop_arrival_time == time(12, 45)
 
 
 def test_update_stops_pm(hass: HomeAssistant) -> None:
@@ -590,19 +616,19 @@ def test_update_stops_pm(hass: HomeAssistant) -> None:
     ]
     coordinator._update_stops(student_data, stops)  # type: ignore This is magic mock
     assert (
-        student_data.pm_start_time
+        student_data.schedules["pm"].start_time
         == (
             datetime.combine(dt_util.now().date(), time(15, 15)) - timedelta(minutes=30)
         ).time()
     )
     assert (
-        student_data.pm_end_time
+        student_data.schedules["pm"].end_time
         == (
             datetime.combine(dt_util.now().date(), time(15, 20)) + timedelta(minutes=30)
         ).time()
     )
-    assert student_data.pm_school_arrival_time == time(15, 30)
-    assert student_data.pm_stop_arrival_time == time(15, 45)
+    assert student_data.schedules["pm"].school_arrival_time == time(15, 30)
+    assert student_data.schedules["pm"].stop_arrival_time == time(15, 45)
 
 
 def test_update_stops_unknown_time_of_day(hass: HomeAssistant) -> None:
@@ -633,14 +659,16 @@ def test_update_stops_unknown_time_of_day(hass: HomeAssistant) -> None:
     ):
         coordinator._update_stops(student_data, stops)  # type: ignore This is magic mock
 
-    assert student_data.am_start_time == time(6, 0)
-    assert student_data.am_end_time == time(9, 0)
-    assert student_data.mid_start_time == time(11, 0)
-    assert student_data.mid_end_time == time(13, 0)
-    assert student_data.pm_start_time == time(14, 0)
-    assert student_data.pm_end_time == time(16, 0)
-    assert student_data.am_school_arrival_time is None
-    assert student_data.pm_school_arrival_time is None
+    assert student_data.schedules["am"].start_time == time(6, 0)
+    assert student_data.schedules["am"].end_time == time(9, 0)
+    assert student_data.schedules["mid"].start_time == time(11, 0)
+    assert student_data.schedules["mid"].end_time == time(13, 0)
+    assert student_data.schedules["pm"].start_time == time(14, 0)
+    assert student_data.schedules["pm"].end_time == time(16, 0)
+    assert student_data.schedules["am"].school_arrival_time is None
+    assert student_data.schedules["pm"].school_arrival_time is None
+    # Unknown time_of_day_id passed directly to _update_eta_stop is a safe no-op
+    coordinator._update_eta_stop(student_data, stops)  # type: ignore[arg-type]
 
 
 def test_is_am(hass: HomeAssistant) -> None:
@@ -687,13 +715,12 @@ def test_student_is_moving_weekend(hass: HomeAssistant) -> None:
     student_data = StudentData(
         first_name="Alice",
         student_id="student1",
-        am_start_time=time(7, 0),
-        am_end_time=time(8, 0),
         has_mid_stops=True,
-        mid_start_time=time(11, 0),
-        mid_end_time=time(12, 0),
-        pm_start_time=time(15, 0),
-        pm_end_time=time(16, 0),
+        schedules=_schedules(
+            am=(time(7, 0), time(8, 0)),
+            mid=(time(11, 0), time(12, 0)),
+            pm=(time(15, 0), time(16, 0)),
+        ),
     )
 
     # Calculate the number of days to shift to get the desired weekday (6 for Saturday)
@@ -713,8 +740,7 @@ def test_student_is_moving_am(hass: HomeAssistant) -> None:
     student_data = StudentData(
         first_name="Alice",
         student_id="student1",
-        am_start_time=time(7, 0),
-        am_end_time=time(8, 0),
+        schedules=_schedules(am=(time(7, 0), time(8, 0))),
     )
 
     with patch(
@@ -736,8 +762,7 @@ def test_student_is_moving_mid(hass: HomeAssistant) -> None:
         first_name="Alice",
         student_id="student1",
         has_mid_stops=True,
-        mid_start_time=time(11, 0),
-        mid_end_time=time(12, 0),
+        schedules=_schedules(mid=(time(11, 0), time(12, 0))),
     )
 
     with patch(
@@ -750,7 +775,7 @@ def test_student_is_moving_mid(hass: HomeAssistant) -> None:
 
 
 def test_student_is_moving_mid_no_mid_stops(hass: HomeAssistant) -> None:
-    """Test the _student_is_moving method within MID time range."""
+    """Test the _student_is_moving method ignores MID when has_mid_stops is False."""
     config_entry = MagicMock()
     config_entry.data = {CONF_UPDATE_INTERVAL: 30}
     config_entry.runtime_data = MagicMock(client=MagicMock())
@@ -759,8 +784,7 @@ def test_student_is_moving_mid_no_mid_stops(hass: HomeAssistant) -> None:
         first_name="Alice",
         student_id="student1",
         has_mid_stops=False,
-        mid_start_time=time(11, 0),
-        mid_end_time=time(12, 0),
+        schedules=_schedules(mid=(time(11, 0), time(12, 0))),
     )
 
     with patch(
@@ -772,8 +796,8 @@ def test_student_is_moving_mid_no_mid_stops(hass: HomeAssistant) -> None:
         assert not coordinator._student_is_moving(student_data)
 
 
-def test_student_is_moving_pm(hass: HomeAssistant) -> None:
-    """Test the _student_is_moving method within PM time range."""
+def test_student_is_moving_pm_and_early_dismissal(hass: HomeAssistant) -> None:
+    """Test PM windows match even when pm_start_time precedes 13:30."""
     config_entry = MagicMock()
     config_entry.data = {CONF_UPDATE_INTERVAL: 30}
     config_entry.runtime_data = MagicMock(client=MagicMock())
@@ -781,17 +805,22 @@ def test_student_is_moving_pm(hass: HomeAssistant) -> None:
     student_data = StudentData(
         first_name="Alice",
         student_id="student1",
-        pm_start_time=time(15, 0),
-        pm_end_time=time(16, 0),
+        has_mid_stops=False,
+        schedules=_schedules(pm=(time(13, 15), time(16, 0))),
     )
 
-    with patch(
-        "homeassistant.util.dt.now",
-        return_value=dt_util.now().replace(
-            month=10, day=31, year=2024, hour=15, minute=30
-        ),
-    ):
-        assert coordinator._student_is_moving(student_data)
+    for hour, minute in ((13, 20), (15, 30)):
+        with patch(
+            "homeassistant.util.dt.now",
+            return_value=dt_util.now().replace(
+                month=10, day=31, year=2024, hour=hour, minute=minute
+            ),
+        ):
+            assert coordinator._student_is_moving(student_data)
+            assert coordinator._active_period(student_data, time(hour, minute)) == (
+                "pm",
+                TimeOfDay.PM,
+            )
 
 
 def test_student_is_not_moving_outside_time_ranges(hass: HomeAssistant) -> None:
@@ -803,13 +832,12 @@ def test_student_is_not_moving_outside_time_ranges(hass: HomeAssistant) -> None:
     student_data = StudentData(
         first_name="Alice",
         student_id="student1",
-        am_start_time=time(7, 0),
-        am_end_time=time(8, 0),
         has_mid_stops=True,
-        mid_start_time=time(11, 0),
-        mid_end_time=time(12, 0),
-        pm_start_time=time(15, 0),
-        pm_end_time=time(16, 0),
+        schedules=_schedules(
+            am=(time(7, 0), time(8, 0)),
+            mid=(time(11, 0), time(12, 0)),
+            pm=(time(15, 0), time(16, 0)),
+        ),
     )
 
     with patch(
@@ -901,23 +929,24 @@ async def test_async_config_entry_first_refresh_updates_vehicle_location(
     await coordinator.async_config_entry_first_refresh()
 
     student_data = coordinator.data["student1"]
-    assert student_data.address == "123 Main St"
-    assert student_data.bus_name == vehicle_location.name
-    assert student_data.display_on_map is True
-    assert student_data.heading == "N"
-    assert student_data.ignition is True
-    assert student_data.latent is False
-    assert student_data.latitude == LATITUDE
-    assert student_data.longitude == LONGITUDE
-    assert student_data.log_time == dt_util.as_local(vehicle_location.log_time)
-    assert student_data.message_code == 1
-    assert student_data.speed == SPEED
+    telemetry = student_data.telemetry
+    assert telemetry.address == "123 Main St"
+    assert telemetry.bus_name == vehicle_location.name
+    assert telemetry.display_on_map is True
+    assert telemetry.heading == "N"
+    assert telemetry.ignition is True
+    assert telemetry.latent is False
+    assert telemetry.latitude == LATITUDE
+    assert telemetry.longitude == LONGITUDE
+    assert telemetry.log_time == dt_util.as_local(vehicle_location.log_time)
+    assert telemetry.message_code == 1
+    assert telemetry.speed == SPEED
 
 
 async def test_async_config_entry_first_refresh_logs_value_error(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Test first refresh logs ValueError and transient errors per period/student."""
+    """Raise ConfigEntryNotReady when all schedule loads fail during setup."""
     config_entry = _make_entry()
     coordinator = HCBDataCoordinator(hass, config_entry)
 
@@ -936,7 +965,10 @@ async def test_async_config_entry_first_refresh_logs_value_error(
         ]
     )
 
-    with caplog.at_level(logging.WARNING):
+    with (
+        caplog.at_level(logging.WARNING),
+        pytest.raises(ConfigEntryNotReady),
+    ):
         await coordinator.async_config_entry_first_refresh()
 
     assert coordinator._school_id == "school_id"
@@ -1049,7 +1081,7 @@ async def test_async_config_entry_first_refresh_continues_after_unassigned_stude
     assert config_entry.runtime_data.client.get_stop_info.await_count == len(
         coordinator.data
     )
-    assert coordinator.data["student2"].am_start_time == time(6, 45)
+    assert coordinator.data["student2"].schedules["am"].start_time == time(6, 45)
 
 
 async def test_async_config_entry_first_refresh_handles_invalid_stops(
@@ -1133,33 +1165,34 @@ async def test_async_setup_auth_and_connection_errors(hass: HomeAssistant) -> No
 async def test_async_setup_uses_fallback_location_when_active_period_absent(
     hass: HomeAssistant,
 ) -> None:
-    """Fall back to any available vehicle_location when active period is absent."""
+    """Fall back to available vehicle_location when active period is absent/None."""
     entry = _make_entry()
     entry.runtime_data.client.get_school_id = AsyncMock(return_value="school_id")
     entry.runtime_data.client.get_parent_info = AsyncMock(
         return_value=MagicMock(
             account_id="parent_id",
             students=[MagicMock(first_name="Alice", student_id="student1")],
-            times=[MagicMock(id=TimeOfDay.AM)],
+            times=[MagicMock(id=TimeOfDay.PM), MagicMock(id=TimeOfDay.AM)],
         )
     )
+    fallback_vehicle = MagicMock(
+        address="Fallback Rd",
+        name="Bus 9",
+        display_on_map=True,
+        heading="S",
+        ignition=True,
+        latent=False,
+        latitude=LATITUDE,
+        longitude=LONGITUDE,
+        log_time=datetime(2026, 9, 2, 15, 0, tzinfo=UTC),
+        message_code=1,
+        speed=10,
+    )
     entry.runtime_data.client.get_stop_info = AsyncMock(
-        return_value=MagicMock(
-            vehicle_location=MagicMock(
-                address="Fallback Rd",
-                name="Bus 9",
-                display_on_map=True,
-                heading="S",
-                ignition=True,
-                latent=False,
-                latitude=LATITUDE,
-                longitude=LONGITUDE,
-                log_time=datetime(2026, 9, 2, 15, 0, tzinfo=UTC),
-                message_code=1,
-                speed=10,
-            ),
-            student_stops=STUDENT_STOPS,
-        )
+        side_effect=[
+            MagicMock(vehicle_location=None, student_stops=[]),
+            MagicMock(vehicle_location=fallback_vehicle, student_stops=STUDENT_STOPS),
+        ]
     )
     coordinator = HCBDataCoordinator(hass, entry)
     with patch(
@@ -1167,7 +1200,7 @@ async def test_async_setup_uses_fallback_location_when_active_period_absent(
         return_value=datetime(2026, 9, 2, 15, 0, tzinfo=UTC),
     ):
         await coordinator.async_config_entry_first_refresh()
-    assert coordinator.data["student1"].address == "Fallback Rd"
+    assert coordinator.data["student1"].telemetry.address == "Fallback Rd"
 
 
 async def test_async_update_data_student_not_moving(hass: HomeAssistant) -> None:
@@ -1180,13 +1213,12 @@ async def test_async_update_data_student_not_moving(hass: HomeAssistant) -> None
         "student1": StudentData(
             first_name="Alice",
             student_id="student1",
-            am_start_time=time(7, 0),
-            am_end_time=time(8, 0),
             has_mid_stops=True,
-            mid_start_time=time(11, 0),
-            mid_end_time=time(12, 0),
-            pm_start_time=time(15, 0),
-            pm_end_time=time(16, 0),
+            schedules=_schedules(
+                am=(time(7, 0), time(8, 0)),
+                mid=(time(11, 0), time(12, 0)),
+                pm=(time(15, 0), time(16, 0)),
+            ),
         )
     }
     config_entry.runtime_data.client.get_stop_info = AsyncMock()
@@ -1212,13 +1244,12 @@ async def test_async_update_data_student_moving(hass: HomeAssistant) -> None:
         "student1": StudentData(
             first_name="Alice",
             student_id="student1",
-            am_start_time=time(7, 0),
-            am_end_time=time(8, 0),
             has_mid_stops=True,
-            mid_start_time=time(11, 0),
-            mid_end_time=time(12, 0),
-            pm_start_time=time(15, 0),
-            pm_end_time=time(16, 0),
+            schedules=_schedules(
+                am=(time(7, 0), time(8, 0)),
+                mid=(time(11, 0), time(12, 0)),
+                pm=(time(15, 0), time(16, 0)),
+            ),
         )
     }
     config_entry.runtime_data.client.get_stop_info = AsyncMock(
@@ -1237,7 +1268,82 @@ async def test_async_update_data_student_moving(hass: HomeAssistant) -> None:
         data = await coordinator._async_update_data()
 
     assert config_entry.runtime_data.client.get_stop_info.call_count == 1
-    assert data["student1"].log_time is not None
+    assert data["student1"].telemetry.log_time is not None
+
+
+async def test_async_update_data_avoids_torn_snapshot_and_preserves_valid_stop(
+    hass: HomeAssistant,
+) -> None:
+    """Invalid stops discard staged telemetry, and bad coords keep valid eta_stops."""
+    config_entry = _make_entry()
+    coordinator = HCBDataCoordinator(hass, config_entry)
+    coordinator._school_id = "school_id"
+    coordinator._parent_id = "parent_id"
+    coordinator.data = {
+        "student1": StudentData(
+            first_name="Alice",
+            student_id="student1",
+            schedules=_schedules(am=(time(7, 0), time(8, 0))),
+        ),
+        "student2": StudentData(
+            first_name="Bob",
+            student_id="student2",
+            schedules=_schedules(am=(time(7, 0), time(8, 0))),
+        ),
+    }
+
+    async def stop_info(
+        _school: str, _parent: str, student_id: str, _tod: str
+    ) -> MagicMock:
+        if student_id == "student1":
+            return MagicMock(
+                vehicle_location=MagicMock(
+                    address="New Torn Addr", log_time=dt_util.now()
+                ),
+                student_stops=[
+                    MagicMock(time_of_day_id=TimeOfDay.AM),
+                    MagicMock(time_of_day_id=TimeOfDay.PM),
+                ],
+            )
+        return MagicMock(
+            vehicle_location=MagicMock(address="Good Addr", log_time=dt_util.now()),
+            student_stops=STUDENT_STOPS,
+        )
+
+    config_entry.runtime_data.client.get_stop_info = AsyncMock(side_effect=stop_info)
+    with patch(
+        "homeassistant.util.dt.now",
+        return_value=dt_util.now().replace(
+            month=10, day=31, year=2024, hour=7, minute=30
+        ),
+    ):
+        updated = await coordinator._async_update_data()
+    # student1 failed _update_stops, so staged vehicle_location must not leak
+    assert updated["student1"].telemetry.address is None
+    assert updated["student2"].telemetry.address == "Good Addr"
+
+    # Transient (0, 0) coordinates must preserve an already-known valid eta_stop
+    valid_stop = MagicMock(
+        stop_type="Stop",
+        time_of_day_id=TimeOfDay.AM,
+        latitude=35.0,
+        longitude=-80.0,
+        stop_id="stop1",
+        start_time=time(7, 0),
+    )
+    bad_coords_stop = MagicMock(
+        stop_type="Stop",
+        time_of_day_id=TimeOfDay.AM,
+        latitude=0.0,
+        longitude=0.0,
+        stop_id="stop1",
+        start_time=time(7, 0),
+    )
+    student = StudentData("Alice", "student1")
+    coordinator._update_eta_stop(student, [valid_stop])
+    assert "am" in student.eta_stops
+    coordinator._update_eta_stop(student, [bad_coords_stop])
+    assert student.eta_stops["am"].stop_id == "stop1"
 
 
 async def test_async_update_data_raises_update_failed_when_all_moving_fail(
@@ -1252,8 +1358,7 @@ async def test_async_update_data_raises_update_failed_when_all_moving_fail(
         "student1": StudentData(
             first_name="Alice",
             student_id="student1",
-            am_start_time=time(7, 0),
-            am_end_time=time(8, 0),
+            schedules=_schedules(am=(time(7, 0), time(8, 0))),
         )
     }
     config_entry.runtime_data.client.get_stop_info = AsyncMock(
@@ -1297,15 +1402,21 @@ async def test_disabled_estimates_skip_history_and_keep_reported_data(
     ):
         coordinator = HCBDataCoordinator(hass, entry)
         await coordinator.async_config_entry_first_refresh()
-        with patch.object(coordinator, "_student_is_moving", return_value=True):
+        with patch(
+            "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+            return_value=datetime(2026, 9, 2, 7, 15, tzinfo=UTC),
+        ):
             result = await coordinator._async_update_data()
-        with patch.object(coordinator, "_student_is_moving", return_value=False):
+        with patch(
+            "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+            return_value=datetime(2026, 9, 2, 10, 0, tzinfo=UTC),
+        ):
             await coordinator._async_update_data()
         history.assert_not_called()
         store.assert_not_called()
     expected_stop_requests = 2  # Initial refresh and active polling only.
     assert client.get_stop_info.await_count == expected_stop_requests
-    assert result["student1"].am_start_time == time(6, 45)
+    assert result["student1"].schedules["am"].start_time == time(6, 45)
     assert result["student1"].eta_stops == {}
     assert result["student1"].eta_estimate is None
     assert coordinator.eta._journeys == {}

@@ -11,7 +11,7 @@ from custom_components.here_comes_the_bus.binary_sensor import (
     _message_code_to_bool,
     async_setup_entry,
 )
-from custom_components.here_comes_the_bus.data import StudentData
+from custom_components.here_comes_the_bus.data import StudentData, VehicleTelemetry
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -50,7 +50,7 @@ async def test_binary_sensor_setup_entry(
         "student2": StudentData(first_name="Bob", student_id="student2"),
     }
     entry.runtime_data = MagicMock(coordinator=coordinator)
-    async_add_entities = AsyncMock()
+    async_add_entities = MagicMock()
 
     await async_setup_entry(hass, entry, async_add_entities)
 
@@ -71,7 +71,11 @@ async def test_binary_sensor_properties() -> None:
     """Test the properties of the HCBBinarySensor class."""
     coordinator = AsyncMock()
     coordinator.data = {}
-    student = StudentData(first_name="Alice", student_id="student1", ignition=True)
+    student = StudentData(
+        first_name="Alice",
+        student_id="student1",
+        telemetry=VehicleTelemetry(ignition=True),
+    )
     description = ENTITY_DESCRIPTIONS[0]
     sensor = HCBBinarySensor(coordinator, description, student)
 
@@ -83,7 +87,7 @@ async def test_binary_sensor_properties() -> None:
     assert sensor.icon == description.icon_on
     assert sensor.is_on is True
 
-    student.ignition = False
+    student.telemetry = VehicleTelemetry(ignition=False)
     coordinator.data = {student.student_id: student}
 
     with patch.object(sensor, "async_write_ha_state") as mock_write_state:
@@ -106,7 +110,7 @@ async def test_binary_sensor_no_value_fn() -> None:
 
 
 async def test_binary_sensor_coordinator_update_empty_data() -> None:
-    """Test the _handle_coordinator_update method when coordinator data is empty."""
+    """Test _handle_coordinator_update notifies HA when coordinator data is empty."""
     coordinator = MagicMock()
     student = StudentData(first_name="Alice", student_id="student1")
     description = ENTITY_DESCRIPTIONS[0]
@@ -115,11 +119,11 @@ async def test_binary_sensor_coordinator_update_empty_data() -> None:
     coordinator.data = {}
     with patch.object(sensor, "async_write_ha_state") as mock_write_state:
         sensor._handle_coordinator_update()
-        mock_write_state.assert_not_called()
+        mock_write_state.assert_called_once()
 
 
 async def test_binary_sensor_coordinator_update_no_student() -> None:
-    """Test the _handle_coordinator_update method when student not in the data."""
+    """Test _handle_coordinator_update notifies HA when student is missing."""
     coordinator = MagicMock()
     student = StudentData(first_name="Alice", student_id="student1")
     description = ENTITY_DESCRIPTIONS[0]
@@ -130,14 +134,17 @@ async def test_binary_sensor_coordinator_update_no_student() -> None:
     }
     with patch.object(sensor, "async_write_ha_state") as mock_write_state:
         sensor._handle_coordinator_update()
-        mock_write_state.assert_not_called()
+        mock_write_state.assert_called_once()
 
 
 async def test_handle_coordinator_update() -> None:
     """Test the _handle_coordinator_update method."""
     coordinator = MagicMock()
-    student = StudentData(first_name="Alice", student_id="student1")
-    student.ignition = True
+    student = StudentData(
+        first_name="Alice",
+        student_id="student1",
+        telemetry=VehicleTelemetry(ignition=True),
+    )
     description = ENTITY_DESCRIPTIONS[0]
     sensor = HCBBinarySensor(coordinator, description, student)
 

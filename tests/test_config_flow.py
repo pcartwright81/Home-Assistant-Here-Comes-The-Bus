@@ -177,7 +177,7 @@ async def test_credentials(hass: HomeAssistant) -> None:
 
 
 async def test_reauth_flow(hass: HomeAssistant) -> None:
-    """Test reauthentication handles errors and updates credentials on success."""
+    """Test reauth error handling, account mismatch abort, and credential update."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         data=MOCK_USER_INPUT,
@@ -189,6 +189,11 @@ async def test_reauth_flow(hass: HomeAssistant) -> None:
     assert result["type"] == data_entry_flow.FlowResultType.FORM
     assert result["step_id"] == "reauth_confirm"
 
+    reauth_input = {
+        CONF_SCHOOL_CODE: "test_school_code",
+        CONF_USERNAME: "new_user",
+        CONF_PASSWORD: "new_password",
+    }
     for exc, expected_error in (
         (CannotConnectError, "cannot_connect"),
         (InvalidAuthError, "invalid_auth"),
@@ -200,10 +205,23 @@ async def test_reauth_flow(hass: HomeAssistant) -> None:
         ):
             failed = await hass.config_entries.flow.async_configure(
                 result["flow_id"],
-                user_input={CONF_USERNAME: "new_user", CONF_PASSWORD: "new_password"},
+                user_input=reauth_input,
             )
             assert failed["type"] == data_entry_flow.FlowResultType.FORM
             assert failed["errors"] == {"base": expected_error}
+
+    # Reauthenticating against a different account aborts with wrong_account
+    mismatch_flow = await entry.start_reauth_flow(hass)
+    with patch(
+        "custom_components.here_comes_the_bus.config_flow.HCBConfigFlowHandler.test_credentials",
+        return_value="different_account",
+    ):
+        aborted = await hass.config_entries.flow.async_configure(
+            mismatch_flow["flow_id"],
+            user_input=reauth_input,
+        )
+        assert aborted["type"] == data_entry_flow.FlowResultType.ABORT
+        assert aborted["reason"] == "wrong_account"
 
     with (
         patch(
@@ -214,10 +232,11 @@ async def test_reauth_flow(hass: HomeAssistant) -> None:
     ):
         success = await hass.config_entries.flow.async_configure(
             result["flow_id"],
-            user_input={CONF_USERNAME: "new_user", CONF_PASSWORD: "new_password"},
+            user_input=reauth_input,
         )
         assert success["type"] == data_entry_flow.FlowResultType.ABORT
         assert success["reason"] == "reauth_successful"
+        assert entry.data[CONF_SCHOOL_CODE] == "test_school_code"
         assert entry.data[CONF_USERNAME] == "new_user"
         assert entry.data[CONF_PASSWORD] == "new_password"
 
@@ -232,6 +251,7 @@ async def test_inferred_stop_options(hass: HomeAssistant) -> None:
         CONF_ARRIVAL_ESTIMATES: True,
         CONF_INFER_STOP: False,
         CONF_STOP_ANNOUNCEMENTS: True,
+        CONF_UPDATE_INTERVAL: 20,
         CONF_START_TIME_OFFSET: -30,
     }
     result = await hass.config_entries.options.async_configure(
@@ -241,18 +261,26 @@ async def test_inferred_stop_options(hass: HomeAssistant) -> None:
     assert entry.options[CONF_INFER_STOP] is True
 
 
-async def test_start_time_offset_options(hass: HomeAssistant) -> None:
-    """Start time offset can be configured through an existing entry's options."""
+async def test_start_time_offset_and_update_interval_options(
+    hass: HomeAssistant,
+) -> None:
+    """Start time offset and update interval can be updated via options."""
     updated_offset = -45
+    updated_interval = 45
     entry = MockConfigEntry(domain=DOMAIN, data=MOCK_USER_INPUT)
     entry.add_to_hass(hass)
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert result["type"] == data_entry_flow.FlowResultType.FORM
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], user_input={CONF_START_TIME_OFFSET: updated_offset}
+        result["flow_id"],
+        user_input={
+            CONF_START_TIME_OFFSET: updated_offset,
+            CONF_UPDATE_INTERVAL: updated_interval,
+        },
     )
     assert result["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
     assert entry.options[CONF_START_TIME_OFFSET] == updated_offset
+    assert entry.options[CONF_UPDATE_INTERVAL] == updated_interval
 
 
 async def test_per_student_direction_options(hass: HomeAssistant) -> None:

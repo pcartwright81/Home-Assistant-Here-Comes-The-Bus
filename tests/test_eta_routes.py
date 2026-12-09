@@ -18,7 +18,7 @@ from custom_components.here_comes_the_bus.const import (
     DOMAIN,
 )
 from custom_components.here_comes_the_bus.coordinator import HCBDataCoordinator
-from custom_components.here_comes_the_bus.data import StudentData
+from custom_components.here_comes_the_bus.data import StudentData, VehicleTelemetry
 from custom_components.here_comes_the_bus.eta import (
     Journey,
     Point,
@@ -391,16 +391,15 @@ async def test_pass_cutoff_is_not_pickup_and_survives_reload(
         "Alice",
         "s",
         eta_stops={"am": STOP},
-        display_on_map=True,
-        latent=False,
-        speed=20,
+        telemetry=VehicleTelemetry(display_on_map=True, latent=False, speed=20),
     )
 
     async def update(instance: HCBDataCoordinator, point: Point) -> None:
-        student.latitude, student.longitude, student.log_time = (
-            point.latitude,
-            point.longitude,
-            point.timestamp,
+        student.telemetry = replace(
+            student.telemetry,
+            latitude=point.latitude,
+            longitude=point.longitude,
+            log_time=point.timestamp,
         )
         with patch(
             "custom_components.here_comes_the_bus.coordinator.dt_util.now",
@@ -469,6 +468,13 @@ def test_legacy_speed_alignment() -> None:
         "eta_speed"
         not in list(align_legacy_fixes(locations, logs, speeds))[2].attributes
     )
+    # Stale location older than MAX_AGE must not be re-stamped with a fresh log_time
+    stale_log = State(
+        "sensor.log",
+        (points[-1].timestamp + timedelta(minutes=5)).isoformat(),
+        last_updated=points[-1].timestamp + timedelta(minutes=5),
+    )
+    assert list(align_legacy_fixes(locations[:1], [stale_log], speeds[:1])) == []
 
 
 @pytest.mark.usefixtures("recorder_db_url")
