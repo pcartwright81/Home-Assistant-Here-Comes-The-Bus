@@ -217,7 +217,7 @@ async def test_history_registry_cache_and_failures(hass: HomeAssistant) -> None:
 
 
 def test_history_load_filters_and_bounds(hass: HomeAssistant) -> None:
-    """Read only complete past windows, preserving GPS-only attribute changes."""
+    """Read missing past windows in one batched query, preserving GPS attributes."""
     dt_util.set_default_time_zone(UTC)
     history = History(hass, "entry")
 
@@ -236,23 +236,19 @@ def test_history_load_filters_and_bounds(hass: HomeAssistant) -> None:
             "minimal_response": False,
             "no_attributes": False,
         }
-        day = end.replace(hour=7, minute=0, second=0, microsecond=0)
-        return {
-            entity_ids[0]: [
-                state(p) for p in approach(day) if start < p.timestamp < end
-            ]
-        }
+        items = []
+        day = start.replace(hour=7, minute=0, second=0, microsecond=0)
+        while day <= end:
+            items.extend(state(p) for p in approach(day) if start <= p.timestamp <= end)
+            day += timedelta(days=1)
+        return {entity_ids[0]: items}
 
     with patch(
         "homeassistant.components.recorder.history.get_significant_states",
         side_effect=read,
     ) as query:
         assert len(history._load("device_tracker.renamed", STOP, BASE)) == 10
-        assert query.call_count == 10
-        assert all(
-            call.args[2] - call.args[1] == timedelta(hours=3)
-            for call in query.call_args_list
-        )
+        assert query.call_count == 1
     with patch(
         "homeassistant.components.recorder.history.get_significant_states",
         return_value={},

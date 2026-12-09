@@ -37,6 +37,7 @@ class PeriodSchedule:
     end_time: time
     school_arrival_time: time | None = None
     stop_arrival_time: time | None = None
+    has_stops: bool = True
 
 
 @dataclass(frozen=True, slots=True)

@@ -101,6 +101,8 @@ class _Segment:
     heading: float
     min_lat: float
     max_lat: float
+    min_lon: float
+    max_lon: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,13 +122,15 @@ class Estimate:
 
     def minutes(self, now: datetime) -> float | None:
         """Return remaining minutes, without displaying overdue predictions as zero."""
-        if (
-            self.arrival is None
-            or self.arrival < now
-            or (self.valid_until is not None and now > self.valid_until)
+        if self.arrival is None:
+            return None
+        now_utc = dt_util.as_utc(now)
+        arrival_utc = dt_util.as_utc(self.arrival)
+        if arrival_utc < now_utc or (
+            self.valid_until is not None and now_utc > dt_util.as_utc(self.valid_until)
         ):
             return None
-        return round((self.arrival - now).total_seconds() / 60, 1)
+        return round((arrival_utc - now_utc).total_seconds() / 60, 1)
 
 
 def distance(first: Point | Stop, second: Point | Stop) -> float:
@@ -181,7 +185,10 @@ def recorder_points(states: Iterable[State]) -> Iterable[Point]:
         ):
             continue
         try:
-            latitude, longitude = float(attrs["latitude"]), float(attrs["longitude"])
+            raw_lat, raw_lon = attrs["latitude"], attrs["longitude"]
+            if isinstance(raw_lat, bool) or isinstance(raw_lon, bool):
+                continue
+            latitude, longitude = float(raw_lat), float(raw_lon)
             stamp = (
                 dt_util.parse_datetime(attrs["eta_log_time"])
                 if attrs.get("eta_log_time")
@@ -445,7 +452,7 @@ def match_segment(point: Point, before: Point, after: Point) -> tuple[float, Poi
 
 
 def _trip_segments(trip: Trip) -> tuple[_Segment, ...]:
-    """Precompute valid historical segment lengths, bearings, and latitude bounds."""
+    """Precompute valid historical segment lengths, bearings, and coordinate bounds."""
     if trip._segments is not None:  # noqa: SLF001
         return trip._segments  # noqa: SLF001
     segments: list[_Segment] = []
@@ -460,6 +467,8 @@ def _trip_segments(trip: Trip) -> tuple[_Segment, ...]:
                     bearing(before, after),
                     min(before.latitude, after.latitude),
                     max(before.latitude, after.latitude),
+                    min(before.longitude, after.longitude),
+                    max(before.longitude, after.longitude),
                 )
             )
     computed = tuple(segments)
@@ -483,12 +492,14 @@ def match_path(
             return []
         direction = bearing(before_live, after_live)
         matches: dict[datetime, tuple[int, Point]] = {}
-        lat = point.latitude
+        lat, lon = point.latitude, point.longitude
+        lon_margin = _SEGMENT_LAT_MARGIN / max(math.cos(math.radians(lat)), 0.01)
         for seg in segments:
             if not (
                 seg.min_lat - _SEGMENT_LAT_MARGIN
                 <= lat
                 <= seg.max_lat + _SEGMENT_LAT_MARGIN
+                and seg.min_lon - lon_margin <= lon <= seg.max_lon + lon_margin
             ):
                 continue
             separation, projected = match_segment(point, seg.before, seg.after)
@@ -648,9 +659,13 @@ def estimate(
 
 def route_position(trip: Trip, stamp: datetime, meters: float) -> Point | None:
     """Advance along historical segments instead of cutting across a loop."""
+    if not math.isfinite(meters) or meters < 0:
+        return None
     for before, after in pairwise(trip.points):
         if after.timestamp <= stamp:
             continue
+        if after.timestamp <= before.timestamp:
+            return None
         fraction = max(
             0.0, (stamp - before.timestamp) / (after.timestamp - before.timestamp)
         )
@@ -681,15 +696,17 @@ def project_trip(
     trip: Trip, anchor: Progress, samples: list[Point]
 ) -> tuple[float, float] | None:
     """Project only a recent, unambiguous match corroborated by current GPS."""
-    point = samples[-1]
-    age = point.timestamp - anchor.timestamp
     if (
-        anchor.point is None
-        or not timedelta(0) < age <= PROJECTION_LIMIT
+        not samples
+        or anchor.point is None
+        or not timedelta(0)
+        < (age := samples[-1].timestamp - anchor.timestamp)
+        <= PROJECTION_LIMIT
         or (max(anchor.matches) - min(anchor.matches)).total_seconds()
         > AMBIGUITY_SECONDS
     ):
         return None
+    point = samples[-1]
     path = [anchor.point, *(p for p in samples if p.timestamp > anchor.timestamp)]
     if any(
         isinstance(p.speed, bool)
@@ -729,6 +746,8 @@ def project_arrival(
     trips: list[Trip], progress: dict[datetime, Progress], samples: list[Point]
 ) -> Estimate:
     """Bridge a short route-match gap without refreshing the confirmed anchors."""
+    if not samples:
+        return Estimate(reason="insufficient_matches")
     candidates = [
         candidate
         for trip in trips
@@ -767,6 +786,28 @@ class Journey:
     passage_start: Point | None = None
     progress: dict[datetime, Progress] = field(default_factory=dict)
     recorded: deque[Point] = field(default_factory=lambda: deque(maxlen=MAX_POINTS))
+    _direction_key: tuple[tuple[datetime, ...], float | None] | None = None
+    _cached_direction: float | None = None
+
+    def record(self, point: Point) -> None:
+        """Append a strictly newer point, resetting recorded history after MAX_GAP."""
+        latest = self.recorded[-1] if self.recorded else self.visit.last
+        if latest is not None and point.timestamp - latest.timestamp > MAX_GAP:
+            self.recorded.clear()
+        if (
+            self.visit.last is None or point.timestamp >= self.visit.last.timestamp
+        ) and (not self.recorded or point.timestamp > self.recorded[-1].timestamp):
+            self.recorded.append(point)
+
+    def _expected_direction(
+        self, trips: list[Trip], override: float | None
+    ) -> float | None:
+        """Memoize expected_direction while trips and override remain unchanged."""
+        key = (tuple(trip.arrival for trip in trips), override)
+        if key != self._direction_key:
+            self._direction_key = key
+            self._cached_direction = expected_direction(trips, override)
+        return self._cached_direction
 
     def observe(
         self, point: Point, stop: Stop, trips: list[Trip], override: float | None = None
@@ -778,9 +819,7 @@ class Journey:
             self.points.clear()
             self.progress.clear()
             self.passage_start = None
-            self.recorded.clear()
-        if not self.recorded or point.timestamp > self.recorded[-1].timestamp:
-            self.recorded.append(point)
+        self.record(point)
         stopped = self.visit.observe(point, stop)
         if self.points and distance(self.points[-1], point) < MIN_MOVEMENT:
             path = [*self.points[:-1], point]
@@ -788,17 +827,18 @@ class Journey:
             path = [*self.points, point][-PATH_POINTS:]
         self.points = path
         previous = path[-2] if len(path) >= MIN_APPROACH_POINTS else None
-        self.progress = {
-            trip.arrival: self.progress[trip.arrival]
-            for trip in trips
-            if trip.arrival in self.progress
-        }
+        if trips:
+            self.progress = {
+                trip.arrival: self.progress[trip.arrival]
+                for trip in trips
+                if trip.arrival in self.progress
+            }
         result = estimate(trips, point, previous, path, self.progress)
         if result.reason == "insufficient_matches":
             projected = project_arrival(trips, self.progress, list(self.recorded))
             if projected.arrival is not None:
                 result = projected
-        direction = expected_direction(trips, override)
+        direction = self._expected_direction(trips, override)
         passed = False
         if direction is not None:
             if self.passage_start is not None:

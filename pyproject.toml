@@ -2,12 +2,12 @@
 
 [project]
 name = "here-comes-the-bus"
-version = "v1.0.9"
+version = "v1.0.10"
 requires-python = ">=3.14"
 dependencies = [
     "pip==26.3",
     "homeassistant==2026.12.0",
-    "hcb-soap-client==0.2.0",
+    "hcb-soap-client==0.4.0",
 ]
 
 [tool.setuptools.packages.find]

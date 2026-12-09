@@ -261,10 +261,10 @@ async def test_same_poll_reported_arrival_and_retry_after_clock_skew(
 async def test_archive_survives_reload_and_bounds_training(hass: HomeAssistant) -> None:
     """Persist capped examples, replace inference with reports, and exclude today."""
     archive = Archive(hass, "archive")
-    key = archive_key("s", "am", STOP, None)
-    # Changing window or direction must keep the same physical archive key
+    key = archive_key("s", "am", STOP)
+    # Changing window must keep the same physical archive key
     shifted_stop = replace(STOP, start=STOP.start.replace(hour=5))
-    assert archive_key("s", "am", shifted_stop, 180.0) == key
+    assert archive_key("s", "am", shifted_stop) == key
     examples = [
         completed_trip(approach(BASE - timedelta(days=i)), STOP) for i in range(-1, 66)
     ]
@@ -290,7 +290,7 @@ async def test_archive_survives_reload_and_bounds_training(hass: HomeAssistant) 
     )
     assert restored.trips(key, BASE + timedelta(days=100)) == []
     # Empty merge for a new stop must not wipe existing archived history
-    changed = archive_key("s", "am", replace(STOP, stop_id="new"), None)
+    changed = archive_key("s", "am", replace(STOP, stop_id="new"))
     await restored.async_merge(changed, [], BASE)
     assert key in restored.records
     await restored.async_merge(changed, [reported], BASE)
@@ -305,7 +305,7 @@ async def test_archive_skips_corrupt_records(hass: HomeAssistant) -> None:
     import json  # noqa: PLC0415
 
     archive = Archive(hass, "corrupt")
-    key = archive_key("s", "am", STOP, None)
+    key = archive_key("s", "am", STOP)
     legacy_key = json.dumps(
         [
             "s",
@@ -344,6 +344,9 @@ async def test_archive_skips_corrupt_records(hass: HomeAssistant) -> None:
         return_value={
             "bad json": [],
             "[]": [],
+            json.dumps([None, "am", "stop", 35.0, -80.0]): [valid],
+            json.dumps(["s", "am", "stop", True, -80.0]): [valid],
+            json.dumps(["s", "am", "stop", 0.0, 0.0]): [valid],
             legacy_key: [bad, valid],
             legacy_key_two: [valid],
         }
@@ -378,7 +381,7 @@ async def test_history_uses_archive_when_recorder_is_missing(
     )
     history = History(hass, "offline")
     student = StudentData("Alice", "s")
-    key = archive_key("s", "am", STOP, None)
+    key = archive_key("s", "am", STOP)
     await history.archive.async_merge(key, trips(), BASE)
     assert len(await history.async_trips(student, "am", STOP, BASE)) == 2
     hass.config.components.add("recorder")
@@ -415,31 +418,40 @@ async def test_history_uses_archive_when_recorder_is_missing(
 def test_recorder_training_uses_reported_arrivals_and_skips_known_days(
     hass: HomeAssistant,
 ) -> None:
-    """Recover historical routes and skip days already present in archive."""
+    """Recover historical routes in one batched query and skip archived days."""
     dt_util.set_default_time_zone(UTC)
     history = History(hass, "labels")
 
-    def day_data(
-        _entity: str, start: datetime, *_args: object
-    ) -> tuple[list, list[State]]:
-        arrival = start.replace(hour=7, minute=4)
-        points = [replace(p, speed=4) for p in approach(start.replace(hour=7))]
-        states = [
-            State(
-                "sensor.arrival",
-                "07:04:00",
-                last_changed=arrival + timedelta(seconds=5),
-            )
-        ]
-        return points, states
+    def span_data(
+        _entity: str,
+        _start: datetime,
+        _end: datetime,
+        target_days: set,
+        *_args: object,
+    ) -> dict:
+        result = {}
+        for day in target_days:
+            day_start = datetime(day.year, day.month, day.day, 7, 0, tzinfo=UTC)
+            arrival = day_start.replace(minute=4)
+            points = [replace(p, speed=4) for p in approach(day_start)]
+            states = [
+                State(
+                    "sensor.arrival",
+                    "07:04:00",
+                    last_changed=arrival + timedelta(seconds=5),
+                )
+            ]
+            result[day] = (points, states)
+        return result
 
-    with patch.object(history, "_day_data", side_effect=day_data) as day_mock:
+    with patch.object(history, "_span_data_by_day", side_effect=span_data) as span_mock:
         learned = history._load(
             "device_tracker.bus", STOP, BASE, arrival_id="sensor.arrival"
         )
         assert len(learned) == 10
         assert all(t.source == "reported_arrival" for t in learned)
-        day_mock.reset_mock()
+        assert span_mock.call_count == 1
+        span_mock.reset_mock()
         known = {t.arrival.date() for t in learned[:8]}
         partial = history._load(
             "device_tracker.bus",
@@ -449,7 +461,21 @@ def test_recorder_training_uses_reported_arrivals_and_skips_known_days(
             known_days=known,
         )
         assert len(partial) == 2
-        assert day_mock.call_count == 2
+        assert span_mock.call_count == 1
+        assert len(span_mock.call_args.args[3]) == 2
+        span_mock.reset_mock()
+        all_known = {t.arrival.date() for t in learned}
+        assert (
+            history._load(
+                "device_tracker.bus",
+                STOP,
+                BASE,
+                arrival_id="sensor.arrival",
+                known_days=all_known,
+            )
+            == []
+        )
+        span_mock.assert_not_called()
 
 
 def test_uncertainty_and_diagnostics(hass: HomeAssistant) -> None:
@@ -504,10 +530,10 @@ async def test_archive_retries_failed_save_without_losing_previous_partition(
 ) -> None:
     """A failed write must not make an unsaved replacement look persisted."""
     archive = Archive(hass, "retry")
-    old_key = archive_key("s", "am", STOP, None)
+    old_key = archive_key("s", "am", STOP)
     await archive.async_merge(old_key, trips(), BASE)
     previous = dict(archive.records)
-    new_key = archive_key("s", "am", replace(STOP, stop_id="new"), None)
+    new_key = archive_key("s", "am", replace(STOP, stop_id="new"))
     archive.store.async_save = AsyncMock(side_effect=[OSError("disk full"), None])
 
     with pytest.raises(OSError, match="disk full"):
@@ -557,12 +583,78 @@ async def test_history_refreshes_when_arrival_entity_changes(
         assert len(history.cache) == 1
 
 
+async def test_history_deduplicates_concurrent_cache_misses(
+    hass: HomeAssistant,
+) -> None:
+    """Concurrent async_trips calls for the same key share a single Recorder load."""
+    import asyncio  # noqa: PLC0415
+
+    entry = MockConfigEntry(domain=DOMAIN, entry_id="singleflight")
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "device_tracker", DOMAIN, "s_location", config_entry=entry
+    )
+    hass.config.components.add("recorder")
+    history = History(hass, entry.entry_id)
+    student = StudentData("Alice", "s")
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def slow_load(*_args: object) -> list:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return trips()
+
+    with patch(
+        "homeassistant.components.recorder.get_instance",
+        return_value=MagicMock(async_add_executor_job=slow_load),
+    ):
+        t1 = asyncio.create_task(history.async_trips(student, "am", STOP, BASE))
+        await started.wait()
+        t2 = asyncio.create_task(history.async_trips(student, "am", STOP, BASE))
+        await asyncio.sleep(0)
+        release.set()
+        r1, r2 = await asyncio.gather(t1, t2)
+    assert calls == 1
+    assert len(r1) == len(r2) == 2
+
+    # Concurrent calls on failure also deduplicate via retry_after inside the lock
+    history.cache.clear()
+    started.clear()
+    release.clear()
+    err_calls = 0
+
+    async def slow_fail(*_args: object) -> list:
+        nonlocal err_calls
+        err_calls += 1
+        started.set()
+        await release.wait()
+        msg = "db offline"
+        raise HomeAssistantError(msg)
+
+    with patch(
+        "homeassistant.components.recorder.get_instance",
+        return_value=MagicMock(async_add_executor_job=slow_fail),
+    ):
+        t1 = asyncio.create_task(history.async_trips(student, "am", STOP, BASE))
+        await started.wait()
+        t2 = asyncio.create_task(history.async_trips(student, "am", STOP, BASE))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(t1, t2)
+    assert err_calls == 1
+
+
 async def test_archive_enriches_existing_trips_with_street_labels(
     hass: HomeAssistant,
 ) -> None:
     """Reconstructed street information upgrades an otherwise identical old trip."""
     archive = Archive(hass, "street-upgrade")
-    key = archive_key("s", "am", STOP, None)
+    key = archive_key("s", "am", STOP)
     original = trips()[0]
     await archive.async_merge(key, [original], BASE)
     enriched = replace(
@@ -630,11 +722,26 @@ async def test_completion_storage_failure_keeps_polling_and_retries(
     assert result["s"].telemetry.bus_name == "123"
     assert result["s"].telemetry.speed == 15
 
-    # Flushing when pending persists cleanly on unload
+    # Flushing on the same day persists cleanly on unload
     coordinator.eta._save_pending = True
     coordinator.eta._store.async_save = AsyncMock()
-    await coordinator.eta.async_flush_completion()
+    with patch(
+        "custom_components.here_comes_the_bus.eta_manager.dt_util.now",
+        return_value=BASE,
+    ):
+        await coordinator.eta.async_flush_completion()
     coordinator.eta._store.async_save.assert_awaited_once()
+
+    # Flushing after midnight drops stale latches instead of corrupting today
+    coordinator.eta._save_pending = True
+    coordinator.eta._store.async_save.reset_mock()
+    with patch(
+        "custom_components.here_comes_the_bus.eta_manager.dt_util.now",
+        return_value=BASE + timedelta(days=1),
+    ):
+        await coordinator.eta.async_flush_completion()
+    coordinator.eta._store.async_save.assert_not_awaited()
+    assert not coordinator.eta._save_pending
 
     # Disabled ETAManager safely no-ops load/save/flush without a Store
     disabled = HCBDataCoordinator(
@@ -648,3 +755,97 @@ async def test_completion_storage_failure_keeps_polling_and_retries(
     await disabled.eta.async_load_completion()
     await disabled.eta.async_save_completion(BASE)
     await disabled.eta.async_flush_completion()
+
+
+async def test_archive_evicts_oldest_keys_beyond_limit(hass: HomeAssistant) -> None:
+    """Exceeding MAX_ARCHIVE_KEYS evicts the stalest routes and retains newest ones."""
+    from custom_components.here_comes_the_bus.eta_archive import (  # noqa: PLC0415
+        MAX_ARCHIVE_KEYS,
+    )
+
+    archive = Archive(hass, "evict")
+    base_trip = trips()[0]
+    oldest_key = archive_key("oldest", "am", STOP)
+    archive.records[oldest_key] = [
+        replace(base_trip, arrival=BASE - timedelta(days=30))
+    ]
+    for idx in range(MAX_ARCHIVE_KEYS - 1):
+        k = archive_key(f"student_{idx}", "am", STOP)
+        archive.records[k] = [replace(base_trip, arrival=BASE - timedelta(days=5))]
+    archive.loaded = True
+
+    newest_key = archive_key("newest", "am", STOP)
+    newest_trip = replace(base_trip, arrival=BASE - timedelta(days=1))
+    await archive.async_merge(newest_key, [newest_trip], BASE)
+    assert len(archive.records) == MAX_ARCHIVE_KEYS
+    assert newest_key in archive.records
+    assert oldest_key not in archive.records
+
+
+async def test_corrupt_completion_lists_and_history_archive_fallback(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Ignore corrupt completion lists and keep learned trips on save error."""
+    hass.config.components.add("recorder")
+    entry = MagicMock(data={}, options={}, entry_id="fallback-entry")
+    coordinator = HCBDataCoordinator(hass, entry)
+    coordinator.eta._store.async_load = AsyncMock(
+        return_value={
+            "day": BASE.date().isoformat(),
+            "visits": 123,
+            "reported": True,
+            "suppressed": "not-a-list",
+        }
+    )
+    with patch(
+        "custom_components.here_comes_the_bus.eta_manager.dt_util.now",
+        return_value=BASE,
+    ):
+        await coordinator.eta.async_load_completion()
+    assert coordinator.eta._arrived == set()
+    assert coordinator.eta._reported == set()
+    assert coordinator.eta._suppressed == set()
+
+    reg = er.async_get(hass)
+    reg.async_get_or_create("device_tracker", DOMAIN, "s_location", config_entry=None)
+    history = History(hass, "fallback-entry")
+    student = StudentData("Alice", "s")
+    learned = trips()
+    history.archive.loaded = True
+    history.archive.async_merge = AsyncMock(side_effect=OSError("disk full"))
+    with (
+        patch.object(history, "_entity_id", return_value="device_tracker.bus"),
+        patch(
+            "homeassistant.components.recorder.get_instance",
+            return_value=MagicMock(
+                async_add_executor_job=AsyncMock(return_value=learned)
+            ),
+        ),
+    ):
+        result = await history.async_trips(student, "am", STOP, BASE)
+        second = await history.async_trips(
+            student, "am", STOP, BASE + timedelta(seconds=20)
+        )
+    assert result == learned
+    assert second == learned
+    assert "Unable to persist bus ETA archive" in caplog.text
+
+    # Midnight rollover during an in-flight load does not poison the new day's cache
+    history2 = History(hass, "rollover-entry")
+    history2.archive.loaded = True
+
+    async def load_across_midnight(*_args: object) -> list:
+        history2.day = (BASE + timedelta(days=1)).date()
+        return learned
+
+    with (
+        patch.object(history2, "_entity_id", return_value="device_tracker.bus"),
+        patch(
+            "homeassistant.components.recorder.get_instance",
+            return_value=MagicMock(async_add_executor_job=load_across_midnight),
+        ),
+    ):
+        result2 = await history2.async_trips(student, "am", STOP, BASE)
+    assert len(result2) == len(learned)
+    assert history2.cache == {}

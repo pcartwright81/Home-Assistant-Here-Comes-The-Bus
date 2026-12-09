@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -65,10 +64,3 @@ class HCBEntity(CoordinatorEntity[HCBDataCoordinator]):
     def icon(self) -> str | None:
         """Return the icon to use in the frontend."""
         return "mdi:bus"
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Handle updated data from the coordinator."""
-        if self.coordinator.data and self._student_id in self.coordinator.data:
-            self._student = self.coordinator.data[self._student_id]
-        self.async_write_ha_state()

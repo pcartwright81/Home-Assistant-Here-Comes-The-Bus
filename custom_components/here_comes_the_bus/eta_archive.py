@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, LOGGER
+from .const import LOGGER, STORAGE_VERSION, eta_trips_storage_key
 from .eta import (
     MAX_HEADING_DIFFERENCE,
     MAX_POINTS,
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 ARCHIVE_DAYS = 60
 ARCHIVE_TRIPS = 30
+MAX_ARCHIVE_KEYS = 64
 IDENTITY_FIELDS = 5
 LEGACY_IDENTITY_FIELDS = 8
 LEGACY_POINT_FIELDS = 4
@@ -39,7 +40,6 @@ def archive_key(
     student_id: str,
     period: str,
     stop: Stop,
-    _direction: float | None = None,
 ) -> str:
     """Partition by student, service, and physical destination identity."""
     return json.dumps(
@@ -90,9 +90,16 @@ def encode_trip(trip: Trip) -> dict[str, Any]:
 
 def decode_trip(value: dict[str, Any]) -> Trip:
     """Validate persisted data before using it for predictions."""
+    raw_points = value["points"]
+    if not isinstance(raw_points, list) or not (
+        MIN_APPROACH_POINTS <= len(raw_points) <= MAX_POINTS
+    ):
+        msg = "Invalid archived trip"
+        raise ValueError(msg)
     arrival = dt_util.parse_datetime(value["arrival"])
     if any(
-        len(row) not in (LEGACY_POINT_FIELDS, POINT_FIELDS) for row in value["points"]
+        not isinstance(row, list) or len(row) not in (LEGACY_POINT_FIELDS, POINT_FIELDS)
+        for row in raw_points
     ):
         msg = "Invalid archived point"
         raise ValueError(msg)
@@ -104,13 +111,12 @@ def decode_trip(value: dict[str, Any]) -> Trip:
             _decode_speed(row[3]),
             row[4] if len(row) == POINT_FIELDS and isinstance(row[4], str) else None,
         )
-        for row in value["points"]
+        for row in raw_points
     )
     direction = value["direction"]
     if (
         arrival is None
         or arrival.tzinfo is None
-        or not MIN_APPROACH_POINTS <= len(points) <= MAX_POINTS
         or any(
             p.timestamp is None
             or p.timestamp.tzinfo is None
@@ -182,7 +188,7 @@ def _deduplicate_by_day(
 
 
 def _normalize_archive_key(raw_key: str) -> str | None:
-    """Accept current 5-field keys and migrate legacy 8-field keys cleanly."""
+    """Accept valid 5-field keys and migrate legacy 8-field keys cleanly."""
     try:
         identity = json.loads(raw_key)
     except ValueError:
@@ -192,7 +198,23 @@ def _normalize_archive_key(raw_key: str) -> str | None:
         LEGACY_IDENTITY_FIELDS,
     ):
         return None
-    return json.dumps(identity[:IDENTITY_FIELDS])
+    student_id, period, stop_id, raw_lat, raw_lon = identity[:IDENTITY_FIELDS]
+    if not (
+        isinstance(student_id, str)
+        and isinstance(period, str)
+        and isinstance(stop_id, str)
+        and student_id
+        and period
+        and stop_id
+    ):
+        return None
+    try:
+        lat, lon = _decode_coordinate(raw_lat), _decode_coordinate(raw_lon)
+    except TypeError:
+        return None
+    if not valid_coordinates(lat, lon):
+        return None
+    return json.dumps([student_id, period, stop_id, lat, lon])
 
 
 class Archive:
@@ -200,7 +222,7 @@ class Archive:
 
     def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
         """Use HA's versioned storage and atomic writes."""
-        self.store = Store(hass, 1, f"{DOMAIN}.eta_trips.{entry_id}")
+        self.store = Store(hass, STORAGE_VERSION, eta_trips_storage_key(entry_id))
         self.records: dict[str, list[Trip]] = {}
         self.loaded = False
         self._lock = asyncio.Lock()
@@ -218,7 +240,7 @@ class Archive:
         if not isinstance(saved, dict):
             LOGGER.warning("Ignoring malformed bus ETA archive")
             saved = {}
-        for raw_key, values in saved.items():
+        for raw_key, values in list(saved.items())[:MAX_ARCHIVE_KEYS]:
             key = _normalize_archive_key(raw_key)
             if key is None or not isinstance(values, list):
                 LOGGER.warning("Ignoring malformed bus ETA archive identity")
@@ -284,6 +306,13 @@ class Archive:
                 for k, ts in records.items()
             }
             records = {k: ts for k, ts in records.items() if ts}
+            if len(records) > MAX_ARCHIVE_KEYS:
+                keep = sorted(
+                    records,
+                    key=lambda k: max(t.arrival for t in records[k]),
+                    reverse=True,
+                )[:MAX_ARCHIVE_KEYS]
+                records = {k: records[k] for k in keep}
             if records != self.records:
                 await self.store.async_save(
                     {k: [encode_trip(trip) for trip in ts] for k, ts in records.items()}
