@@ -3,10 +3,10 @@
 [project]
 name = "here-comes-the-bus"
 version = "v1.0.10"
-requires-python = ">=3.14"
+requires-python = ">=3.14.2"
 dependencies = [
     "pip==26.3",
-    "homeassistant==2026.12.0",
+    "homeassistant @ https://github.com/home-assistant/core/archive/66f8a325db057882ab14d7d807d9b76b31ec0c62.tar.gz",
     "hcb-soap-client==0.4.0",
 ]
 
@@ -15,7 +15,7 @@ include = ["custom_components*"]
 
 [project.optional-dependencies]
 test = [
-    "pytest-homeassistant==2026.12.0",
+    "pytest-homeassistant @ https://github.com/home-assistant/core/archive/66f8a325db057882ab14d7d807d9b76b31ec0c62.tar.gz#subdirectory=packages/pytest-homeassistant",
     "pytest-cov==7.1.0",
     "pytest-timeout==2.4.0",
     "pycares<5.2.2",
