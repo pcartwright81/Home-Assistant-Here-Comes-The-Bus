@@ -52,6 +52,8 @@ if TYPE_CHECKING:
 MAX_CONCURRENT_REQUESTS = 4
 IDLE_UPDATE_INTERVAL = timedelta(minutes=15)
 SCHEDULE_RETRY_INTERVAL = timedelta(minutes=15)
+SCHEDULE_REFRESH_LEAD_MINUTES = 60
+DEFAULT_SCHEDULE_REFRESH_TIME = time(5, 0)
 _REF_DATE = date(2000, 1, 1)
 _REDACT_VISIBLE_CHARS = 4
 
@@ -125,6 +127,7 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
         self._schedule_day: date | None = None
         self._schedules_incomplete = False
         self._schedule_retry_after: datetime | None = None
+        self._known_active_students: set[str] = set()
         self._period_to_tod_id: dict[str, str] = {
             "am": TimeOfDay.AM,
             "mid": TimeOfDay.MID,
@@ -243,12 +246,30 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
                 for student in students.values()
             )
         )
-        if students and canonical_times and not any(ok for ok, _ in results):
+        if students and canonical_times and not any(ok for ok, _, _ in results):
             msg = "Unable to load Here Comes The Bus schedules for any student"
             raise UpdateFailed(msg)
+        for student_id, (_, _, has_stops) in zip(students, results, strict=True):
+            if has_stops:
+                self._known_active_students.add(student_id)
+        missing_stops = bool(
+            students
+            and canonical_times
+            and (
+                not any(has_stops for _, _, has_stops in results)
+                or any(
+                    student_id in self._known_active_students and not has_stops
+                    for student_id, (_, _, has_stops) in zip(
+                        students, results, strict=True
+                    )
+                )
+            )
+        )
         self._schedule_day = now.date()
         self._schedules_incomplete = bool(
-            students and canonical_times and not all(full for _, full in results)
+            students
+            and canonical_times
+            and (not all(full for _, full, _ in results) or missing_stops)
         )
         self._schedule_retry_after = (
             now + SCHEDULE_RETRY_INTERVAL if self._schedules_incomplete else None
@@ -269,9 +290,10 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
         times: Sequence[Any],
         active_tod: str,
         semaphore: asyncio.Semaphore,
-    ) -> tuple[bool, bool]:
+    ) -> tuple[bool, bool, bool]:
         """Load AM/MID/PM stop schedules concurrently with fault isolation."""
         redacted_student = _redact_id(student_data.student_id)
+        prev_has_mid_stops = student_data.has_mid_stops
 
         async def _fetch_period(time_of_day: Any) -> StopResponse | None:
             try:
@@ -303,6 +325,7 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
         active_location_set = False
         fetched = 0
         valid = 0
+        loaded_stops = False
         for time_of_day, stop_response in zip(times, responses, strict=True):
             if stop_response is None:
                 continue
@@ -345,9 +368,26 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
                 )
             else:
                 valid += 1
+                loaded_stops = True
+        if not loaded_stops and student_data.student_id in self._known_active_students:
+            student_data.has_mid_stops = prev_has_mid_stops
         if not active_location_set and fallback_location is not None:
             self._update_vehicle_location(student_data, fallback_location)
-        return fetched > 0, valid == len(times)
+        return fetched > 0, valid == len(times), loaded_stops
+
+    def _schedule_refresh_time(self) -> time:
+        """Return the local time when daily schedule refresh should begin."""
+        starts = [
+            student.schedules[period].start_time
+            for student in self.data.values()
+            for period in (
+                ("am", "mid", "pm") if student.has_mid_stops else ("am", "pm")
+            )
+            if student.schedules[period].has_stops
+        ]
+        if starts:
+            return self._adjust_time(min(starts), -SCHEDULE_REFRESH_LEAD_MINUTES)
+        return DEFAULT_SCHEDULE_REFRESH_TIME
 
     def _adjust_update_interval(
         self, students: dict[str, StudentData], now: datetime
@@ -379,14 +419,15 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
     async def _async_maybe_refresh_schedules(
         self, now: datetime
     ) -> tuple[dict[str, StudentData], bool, bool]:
-        """Refresh schedules on rollover or retry, flagging reload on shape change."""
-        if not (
-            self._schedule_day is not None
-            and (now.date() > self._schedule_day or self._schedules_incomplete)
-            and (
-                self._schedule_retry_after is None or now >= self._schedule_retry_after
-            )
-        ):
+        """Refresh schedules before the weekday morning window or on retry."""
+        if self._schedule_day is None or now.weekday() >= SATURDAY:
+            return self.data, False, False
+        if self._schedule_retry_after is not None and now < self._schedule_retry_after:
+            return self.data, False, False
+        is_new_day = now.date() > self._schedule_day
+        if not (is_new_day or self._schedules_incomplete):
+            return self.data, False, False
+        if is_new_day and now.time() < self._schedule_refresh_time():
             return self.data, False, False
         try:
             refreshed = await self._async_fetch_schedules(now)
@@ -396,7 +437,11 @@ class HCBDataCoordinator(DataUpdateCoordinator[dict[str, StudentData]]):
             return self.data, False, False
         old_shape = {(sid, s.has_mid_stops) for sid, s in self.data.items()}
         new_shape = {(sid, s.has_mid_stops) for sid, s in refreshed.items()}
-        return refreshed, True, old_shape != new_shape
+        return (
+            refreshed,
+            True,
+            not self._schedules_incomplete and old_shape != new_shape,
+        )
 
     async def _async_update_data(self) -> dict[str, StudentData]:
         """Refresh moving students concurrently and return fresh data snapshots."""
