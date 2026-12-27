@@ -31,6 +31,7 @@ from custom_components.here_comes_the_bus.const import (
     MIN_UPDATE_INTERVAL,
 )
 from custom_components.here_comes_the_bus.coordinator import (
+    DEFAULT_SCHEDULE_REFRESH_TIME,
     IDLE_UPDATE_INTERVAL,
     HCBDataCoordinator,
     TimeOfDay,
@@ -1760,3 +1761,215 @@ async def test_redact_id_and_reload_on_student_shape_change(
     student = coordinator2.data["student1"]
     assert student.schedules["am"].has_stops is False
     assert coordinator2._active_period(student, time(7, 0)) is None
+
+
+async def test_daily_schedule_refresh_waits_for_weekday_morning_window(
+    hass: HomeAssistant,
+) -> None:
+    """Defer daily schedule refresh on weekends and overnight until morning."""
+    entry = _make_entry(options={CONF_ARRIVAL_ESTIMATES: False})
+    client = entry.runtime_data.client
+    client.get_school_id = AsyncMock(return_value="school_id")
+    am_tod = MagicMock(id=TimeOfDay.AM)
+    am_tod.name = "AM"
+    pm_tod = MagicMock(id=TimeOfDay.PM)
+    pm_tod.name = "PM"
+    parent = MagicMock(
+        account_id="parent_id",
+        students=[MagicMock(first_name="Alice", student_id="student1")],
+        times=(am_tod, pm_tod),
+    )
+    client.get_parent_info = AsyncMock(return_value=parent)
+    am_stops = (
+        MagicMock(
+            stop_type="Stop",
+            time_of_day_id=TimeOfDay.AM,
+            start_time=time(7, 30),
+            arrival_time=None,
+            latitude=LATITUDE,
+            longitude=LONGITUDE,
+            stop_id="am1",
+        ),
+    )
+    pm_stops = (
+        MagicMock(
+            stop_type="Stop",
+            time_of_day_id=TimeOfDay.PM,
+            start_time=time(15, 30),
+            arrival_time=None,
+            latitude=LATITUDE,
+            longitude=LONGITUDE,
+            stop_id="pm1",
+        ),
+    )
+    by_tod = {TimeOfDay.AM: am_stops, TimeOfDay.PM: pm_stops}
+    client.get_stop_info = AsyncMock(
+        side_effect=lambda _s, _p, _sid, tid: MagicMock(
+            vehicle_location=None, student_stops=by_tod.get(tid, ())
+        )
+    )
+    coordinator = HCBDataCoordinator(hass, entry)
+
+    # Friday afternoon setup -> AM polling starts at 07:00, refresh opens at 06:00
+    friday_pm = datetime(2026, 9, 4, 15, 0, tzinfo=UTC)
+    with patch(
+        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        return_value=friday_pm,
+    ):
+        await coordinator.async_config_entry_first_refresh()
+    client.get_parent_info.reset_mock()
+    client.get_stop_info.reset_mock()
+
+    # Saturday morning and Monday overnight (00:05, 05:59) must not hit the API
+    for skipped_time in (
+        datetime(2026, 9, 5, 7, 0, tzinfo=UTC),
+        datetime(2026, 9, 7, 0, 5, tzinfo=UTC),
+        datetime(2026, 9, 7, 5, 59, tzinfo=UTC),
+    ):
+        with patch(
+            "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+            return_value=skipped_time,
+        ):
+            await coordinator._async_update_data()
+    assert client.get_parent_info.await_count == 0
+    assert client.get_stop_info.await_count == 0
+
+    # Monday at 06:00 (1 hour before AM window) refreshes schedules
+    monday_refresh = datetime(2026, 9, 7, 6, 0, tzinfo=UTC)
+    with patch(
+        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        return_value=monday_refresh,
+    ):
+        await coordinator._async_update_data()
+    assert client.get_parent_info.await_count == 1
+    assert client.get_stop_info.await_count == len(parent.times)
+
+
+async def test_empty_schedule_refresh_retries_and_recovers(
+    hass: HomeAssistant,
+) -> None:
+    """Retry empty schedule responses without losing MID shape or polling all day."""
+    entry = _make_entry(options={CONF_ARRIVAL_ESTIMATES: False})
+    client = entry.runtime_data.client
+    client.get_school_id = AsyncMock(return_value="school_id")
+    tods = []
+    for tod_id, name in (
+        (TimeOfDay.AM, "AM"),
+        (TimeOfDay.MID, "MID"),
+        (TimeOfDay.PM, "PM"),
+    ):
+        tod = MagicMock(id=tod_id)
+        tod.name = name
+        tods.append(tod)
+    parent = MagicMock(
+        account_id="parent_id",
+        students=[MagicMock(first_name="Alice", student_id="student1")],
+        times=tuple(tods),
+    )
+    client.get_parent_info = AsyncMock(return_value=parent)
+    populated = {
+        TimeOfDay.AM: (
+            MagicMock(
+                stop_type="Stop",
+                time_of_day_id=TimeOfDay.AM,
+                start_time=time(7, 30),
+                arrival_time=None,
+                latitude=LATITUDE,
+                longitude=LONGITUDE,
+                stop_id="am1",
+            ),
+        ),
+        TimeOfDay.MID: (
+            MagicMock(
+                stop_type="Stop",
+                time_of_day_id=TimeOfDay.MID,
+                start_time=time(11, 30),
+                arrival_time=None,
+                latitude=LATITUDE,
+                longitude=LONGITUDE,
+                stop_id="mid1",
+            ),
+        ),
+        TimeOfDay.PM: (
+            MagicMock(
+                stop_type="Stop",
+                time_of_day_id=TimeOfDay.PM,
+                start_time=time(15, 30),
+                arrival_time=None,
+                latitude=LATITUDE,
+                longitude=LONGITUDE,
+                stop_id="pm1",
+            ),
+        ),
+    }
+    current_stops: dict[str, tuple[MagicMock, ...]] = dict(populated)
+    client.get_stop_info = AsyncMock(
+        side_effect=lambda _s, _p, _sid, tid: MagicMock(
+            vehicle_location=None, student_stops=current_stops.get(tid, ())
+        )
+    )
+    coordinator = HCBDataCoordinator(hass, entry)
+
+    day1 = datetime(2026, 9, 2, 15, 0, tzinfo=UTC)
+    with patch(
+        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        return_value=day1,
+    ):
+        await coordinator.async_config_entry_first_refresh()
+    assert coordinator.data["student1"].has_mid_stops is True
+
+    # Day 2 at 06:00: API temporarily returns empty stops for all periods
+    current_stops.clear()
+    day2_empty = datetime(2026, 9, 3, 6, 0, tzinfo=UTC)
+    with (
+        patch(
+            "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+            return_value=day2_empty,
+        ),
+        patch.object(
+            hass.config_entries, "async_schedule_reload"
+        ) as mock_schedule_reload,
+    ):
+        coordinator.data = await coordinator._async_update_data()
+    student = coordinator.data["student1"]
+    assert student.schedules["am"].has_stops is False
+    assert student.has_mid_stops is True
+    assert coordinator._schedules_incomplete is True
+    assert coordinator._schedule_refresh_time() == DEFAULT_SCHEDULE_REFRESH_TIME
+    mock_schedule_reload.assert_not_called()
+
+    # Backoff prevents immediate retry at 06:05
+    client.get_parent_info.reset_mock()
+    with patch(
+        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        return_value=day2_empty + timedelta(minutes=5),
+    ):
+        await coordinator._async_update_data()
+    assert client.get_parent_info.await_count == 0
+
+    # Once stops publish at 06:15, retry recovers without spurious reload
+    current_stops.update(populated)
+    with (
+        patch(
+            "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+            return_value=day2_empty + timedelta(minutes=15),
+        ),
+        patch.object(
+            hass.config_entries, "async_schedule_reload"
+        ) as mock_schedule_reload,
+    ):
+        coordinator.data = await coordinator._async_update_data()
+    recovered = coordinator.data["student1"]
+    assert recovered.schedules["am"].has_stops is True
+    assert recovered.schedules["pm"].has_stops is True
+    assert recovered.has_mid_stops is True
+    assert coordinator._schedules_incomplete is False
+    mock_schedule_reload.assert_not_called()
+
+    # Bus resumes normal active polling inside the morning window
+    with patch(
+        "custom_components.here_comes_the_bus.coordinator.dt_util.now",
+        return_value=datetime(2026, 9, 3, 7, 5, tzinfo=UTC),
+    ):
+        await coordinator._async_update_data()
+    assert coordinator.update_interval == coordinator._base_update_interval
