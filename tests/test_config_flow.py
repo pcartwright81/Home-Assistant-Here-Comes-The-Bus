@@ -296,7 +296,9 @@ async def test_reauth_flow_legacy_entry_backfills_unique_id(
 
 async def test_inferred_stop_options(hass: HomeAssistant) -> None:
     """Inference is opt-in and can be enabled through an existing entry's options."""
-    entry = MockConfigEntry(domain=DOMAIN, data=MOCK_USER_INPUT)
+    entry = MockConfigEntry(
+        domain=DOMAIN, data=MOCK_USER_INPUT, version=HCBConfigFlowHandler.VERSION
+    )
     entry.add_to_hass(hass)
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert result["type"] == data_entry_flow.FlowResultType.FORM
@@ -320,7 +322,9 @@ async def test_start_time_offset_and_update_interval_options(
     """Start time offset and update interval can be updated via options."""
     updated_offset = -45
     updated_interval = 45
-    entry = MockConfigEntry(domain=DOMAIN, data=MOCK_USER_INPUT)
+    entry = MockConfigEntry(
+        domain=DOMAIN, data=MOCK_USER_INPUT, version=HCBConfigFlowHandler.VERSION
+    )
     entry.add_to_hass(hass)
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert result["type"] == data_entry_flow.FlowResultType.FORM
@@ -341,6 +345,7 @@ async def test_per_student_direction_options(hass: HomeAssistant) -> None:
     entry = MockConfigEntry(
         domain=DOMAIN,
         data=MOCK_USER_INPUT,
+        version=HCBConfigFlowHandler.VERSION,
         options={
             CONF_DIRECTIONS: {
                 "other": {"am": "N", "pm": "S"},
@@ -394,6 +399,7 @@ async def test_arrival_estimates_toggle_reloads_and_preserves_options(
     entry = MockConfigEntry(
         domain=DOMAIN,
         data=MOCK_USER_INPUT,
+        version=HCBConfigFlowHandler.VERSION,
         options={CONF_DIRECTIONS: directions, CONF_INFER_STOP: True},
     )
     entry.add_to_hass(hass)
